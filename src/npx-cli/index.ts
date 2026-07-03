@@ -54,8 +54,8 @@ ${styleText('bold', 'Runtime Commands')} (requires Bun, delegates to installed p
 
 ${styleText('bold', 'IDE Identifiers')}:
   claude-code, cursor, gemini-cli, opencode, openclaw,
-  windsurf, codex-cli, copilot-cli, antigravity, goose,
-  roo-code, warp
+  windsurf, codex-cli, copilot-cli, antigravity, antigravity-cli,
+  goose, roo-code, warp
 `);
 }
 
