@@ -76,6 +76,13 @@ export const contextHandler: EventHandler = {
       exitCode: HOOK_EXIT_CODES.SUCCESS,
     };
 
+    const contextResult = await executeWithWorkerFallback<string>(apiPath, 'GET', undefined, {
+      allowLazySpawn: false,
+    });
+    if (isWorkerFallback(contextResult)) {
+      return emptyResult;
+    }
+
     let additionalContext: string;
     const mcpContextResult = input.platform === 'codex'
       ? await fetchSessionStartContextViaMcp({
@@ -87,7 +94,9 @@ export const contextHandler: EventHandler = {
     if (mcpContextResult !== null) {
       additionalContext = mcpContextResult;
     } else {
-      const contextResult = await executeWithWorkerFallback<string>(apiPath, 'GET');
+      const contextResult = await executeWithWorkerFallback<string>(apiPath, 'GET', undefined, {
+        allowLazySpawn: false,
+      });
       if (isWorkerFallback(contextResult)) {
         return emptyResult;
       }
@@ -115,30 +124,17 @@ export const contextHandler: EventHandler = {
 
     let coloredTimeline = '';
     if (showTerminalOutput) {
-      const mcpColorResult = input.platform === 'codex'
-        ? await fetchSessionStartContextViaMcp({
-            projects: context.allProjects,
-            ...(normalizedPlatformSource ? { platformSource: normalizedPlatformSource } : {}),
-            colors: true,
-          })
-        : null;
-      if (mcpColorResult !== null) {
-        coloredTimeline = mcpColorResult;
-      } else {
-        const colorResult = await executeWithWorkerFallback<string>(colorApiPath, 'GET');
-        if (!isWorkerFallback(colorResult) && typeof colorResult === 'string') {
-          coloredTimeline = colorResult.trim();
-        }
+      const colorResult = await executeWithWorkerFallback<string>(colorApiPath, 'GET', undefined, {
+        allowLazySpawn: false,
+      });
+      if (!isWorkerFallback(colorResult) && typeof colorResult === 'string') {
+        coloredTimeline = colorResult.trim();
       }
     }
 
     const platform = input.platform;
 
-    // Antigravity CLI (like the former Gemini CLI) is hooks-based, not an
-    // MCP-context-fetch platform like Codex — colorApiPath never populates
-    // coloredTimeline for it (colors are claude-code-only above), so fall
-    // back to the plain additionalContext for terminal display.
-    const displayContent = coloredTimeline || (platform === 'antigravity-cli' ? additionalContext : '');
+    const displayContent = coloredTimeline || (platform === 'gemini-cli' || platform === 'gemini' || platform === 'antigravity-cli' || platform === 'antigravity' ? additionalContext : '');
 
     const systemMessage = showTerminalOutput && displayContent
       ? `${displayContent}\n\nView Observations Live @ http://localhost:${port}`

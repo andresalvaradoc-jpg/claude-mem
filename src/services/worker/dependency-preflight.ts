@@ -3,11 +3,14 @@ import os from 'os';
 import fs from 'fs';
 import { sanitizeEnv } from '../../supervisor/env-sanitizer.js';
 import { findClaudeExecutable as defaultFindClaudeExecutable } from '../../shared/find-claude-executable.js';
+import { findKiroCliExecutable } from './KiroProvider.js';
 import { logger } from '../../utils/logger.js';
 import {
   clearDependencyStatus,
   recordClaudeCliSetupRequired,
+  recordHelixCliUnavailable,
   recordUvxVectorSearchUnavailable,
+  recordKiroCliSetupRequired,
   snapshotDependencyHealth,
   type DependencyHealthSnapshot,
 } from '../../shared/dependency-health.js';
@@ -15,6 +18,8 @@ import {
 interface DependencyPreflightSettings {
   CLAUDE_MEM_PROVIDER?: string;
   CLAUDE_MEM_CHROMA_ENABLED?: string;
+  CLAUDE_MEM_HELIX_ENABLED?: string;
+  CLAUDE_MEM_DB_BACKEND?: string;
 }
 
 interface ClassifiedClaudeSetupError {
@@ -157,6 +162,8 @@ function resolveUvxCommand(options: WorkerDependencyPreflightOptions): string {
 export function runWorkerDependencyPreflight(options: WorkerDependencyPreflightOptions): DependencyHealthSnapshot {
   const provider = options.settings.CLAUDE_MEM_PROVIDER || 'claude';
   const chromaEnabled = options.settings.CLAUDE_MEM_CHROMA_ENABLED !== 'false';
+  const helixEnabled = options.settings.CLAUDE_MEM_HELIX_ENABLED === 'true'
+    || (options.settings.CLAUDE_MEM_DB_BACKEND ?? '').includes('helix');
 
   if (provider === 'claude') {
     const findClaudeExecutable = options.findClaudeExecutable ?? (() => defaultFindClaudeExecutable('WORKER'));
@@ -178,6 +185,17 @@ export function runWorkerDependencyPreflight(options: WorkerDependencyPreflightO
     clearDependencyStatus('claude_cli');
   }
 
+  if (provider === 'kiro') {
+    if (findKiroCliExecutable()) {
+      clearDependencyStatus('kiro_cli');
+    } else {
+      logger.warn('WORKER', 'Kiro CLI dependency preflight failed: kiro-cli not found');
+      recordKiroCliSetupRequired('kiro-cli not found — the Kiro compression provider cannot run.');
+    }
+  } else {
+    clearDependencyStatus('kiro_cli');
+  }
+
   if (chromaEnabled) {
     const uvxCommand = resolveUvxCommand(options);
     if (hasExecutableOnPath(uvxCommand, options)) {
@@ -192,6 +210,17 @@ export function runWorkerDependencyPreflight(options: WorkerDependencyPreflightO
     }
   } else {
     clearDependencyStatus('uvx');
+  }
+
+  if (helixEnabled) {
+    if (hasExecutableOnPath('helix', options)) {
+      clearDependencyStatus('helix');
+    } else {
+      logger.warn('WORKER', 'helix executable not found during worker dependency preflight');
+      recordHelixCliUnavailable('helix executable not found on effective PATH for HelixDB backend');
+    }
+  } else {
+    clearDependencyStatus('helix');
   }
 
   return snapshotDependencyHealth();

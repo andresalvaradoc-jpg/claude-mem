@@ -3,6 +3,7 @@ import { DatabaseManager } from './DatabaseManager.js';
 import { SessionManager } from './SessionManager.js';
 import { logger } from '../../utils/logger.js';
 import { buildInitPrompt, buildObservationPrompt, buildSummaryPrompt, buildContinuationPrompt } from '../../sdk/prompts.js';
+import { getDedupFoldConfig } from './dedup-fold.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH, OBSERVER_SESSIONS_DIR, ensureDir, paths } from '../../shared/paths.js';
 import { buildIsolatedEnvWithFreshOAuth, getAuthMethodDescription } from '../../shared/EnvManager.js';
@@ -163,6 +164,42 @@ export function classifyClaudeError(err: unknown): ClassifiedProviderError {
   return new ClassifiedProviderError(message, { kind: 'transient', cause: err });
 }
 
+/**
+ * One-permit gate that applies backpressure between the message generator
+ * (producer) and the SDK response consumer during backfill (#2690). Without it,
+ * the generator yields the whole pre-queued batch back-to-back, the streaming
+ * SDK coalesces those user messages into a couple of turns, and a single empty
+ * response confirms-away the entire batch un-judged. `wait()` blocks the
+ * generator after each observation until the consumer `release()`s that turn;
+ * a release arriving before its matching wait is latched (counted) so the two
+ * coroutines cannot deadlock regardless of which runs first. Backfill-only —
+ * live capture never constructs a gate, so its behavior is unchanged.
+ */
+class TurnGate {
+  private pending = 0;
+  private resolver: (() => void) | null = null;
+
+  wait(): Promise<void> {
+    if (this.pending > 0) {
+      this.pending--;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.resolver = resolve;
+    });
+  }
+
+  release(): void {
+    if (this.resolver) {
+      const resolve = this.resolver;
+      this.resolver = null;
+      resolve();
+    } else {
+      this.pending++;
+    }
+  }
+}
+
 export class ClaudeProvider {
   private dbManager: DatabaseManager;
   private sessionManager: SessionManager;
@@ -174,6 +211,7 @@ export class ClaudeProvider {
 
   async startSession(session: ActiveSession, worker?: WorkerRef): Promise<void> {
     const cwdTracker = { lastCwd: undefined as string | undefined };
+    const observerExtraArgs = ['--no-session-persistence'];
 
     // Find and validate Claude executable (shared utility, closes #2222)
     let claudePath: string;
@@ -196,10 +234,27 @@ export class ClaudeProvider {
     // accumulator starts from zero — reset the per-turn cost baseline with it.
     session.lastResultTotalCostUsd = null;
 
-    const messageGenerator = this.createMessageGenerator(session, cwdTracker);
+    // Backfill pacing (#2690): gate the generator to one observation per
+    // assistant turn so the pre-queued batch isn't flooded into the SDK and
+    // confirmed-away un-judged. The gate is consulted only when session.backfill
+    // is set — read FRESH in both the generator and the consumer below, never
+    // snapshotted here. session.backfill can flip true just after startSession
+    // begins but before the async generator's body first runs, so capturing it
+    // now would race; we always build the gate and let the runtime checks decide.
+    // Live never sets session.backfill, so it never waits → behavior unchanged.
+    const turnGate = new TurnGate();
+    const messageGenerator = this.createMessageGenerator(session, cwdTracker, turnGate);
 
-    const hasRealMemorySessionId = !!session.memorySessionId;
-    const shouldResume = hasRealMemorySessionId && session.lastPromptNumber > 1 && !session.forceInit;
+    if (session.memorySessionId) {
+      // Observer spawns intentionally opt out of Claude transcript persistence.
+      // A carried session_id from an earlier no-persist spawn is therefore not
+      // safe to feed back into `resume` on a later fresh process.
+      this.dbManager.getSessionStore().updateMemorySessionId(session.sessionDbId, null);
+      session.memorySessionId = null;
+    }
+
+    const hasRealMemorySessionId = false;
+    const shouldResume = false;
 
     if (session.forceInit) {
       logger.info('SDK', 'forceInit flag set, starting fresh SDK session', {
@@ -211,10 +266,28 @@ export class ClaudeProvider {
 
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
     const maxConcurrent = parseInt(settings.CLAUDE_MEM_MAX_CONCURRENT_AGENTS, 10) || 2;
+    // #2956 — proactive cumulative context bound. Unlike the OpenRouter/Gemini
+    // providers (which resend a sliced history each stateless turn), the Agent
+    // SDK owns the conversation internally and we resume it via memorySessionId,
+    // so session.conversationHistory cannot be truncated to bound context. The
+    // only lever is to start a fresh SDK session once the SDK-reported context
+    // grows too large. We read the real per-turn context size from usage and, if
+    // it exceeds this cap, reset to a fresh start *before* hitting the hard
+    // "Prompt is too long" wall (which otherwise saves zero memory).
+    const maxObserverTokens = resolveObserverMaxTokens(settings);
     await waitForSlot(maxConcurrent, session.abortController.signal);
 
     const isolatedEnv = sanitizeEnv(await buildIsolatedEnvWithFreshOAuth());
-    const authMethod = getAuthMethodDescription();
+
+    // DeepSeek: inject API key and base URL from settings (not .env)
+    if (isDeepseekSelected() && settings.CLAUDE_MEM_DEEPSEEK_API_KEY) {
+      isolatedEnv.ANTHROPIC_API_KEY = settings.CLAUDE_MEM_DEEPSEEK_API_KEY;
+      isolatedEnv.ANTHROPIC_BASE_URL = 'https://api.deepseek.com/anthropic';
+    }
+
+    const authMethod = isDeepseekSelected()
+      ? 'DeepSeek API key (from CLAUDE_MEM_DEEPSEEK_API_KEY in settings.json)'
+      : getAuthMethodDescription();
 
     logger.info('SDK', 'Starting SDK query', {
       sessionDbId: session.sessionDbId,
@@ -250,7 +323,7 @@ export class ClaudeProvider {
         pathToClaudeCodeExecutable: claudePath,
         abortController: session.abortController,
         ...(shouldResume && session.memorySessionId ? { resume: session.memorySessionId } : {}),
-        spawnClaudeCodeProcess: createSdkSpawnFactory(session.sessionDbId),
+        spawnClaudeCodeProcess: createSdkSpawnFactory(session.sessionDbId, observerExtraArgs),
       }),
     });
 
@@ -312,6 +385,10 @@ export class ClaudeProvider {
         }
 
         if (message.type === 'assistant') {
+          // #2956 — full read-context size reported by the SDK for this turn
+          // (fresh input + cache writes + cache reads). 0 when the turn carried
+          // no usage; the proactive bound below only fires on a real reading.
+          let currentContextTokens = 0;
           const content = message.message.content;
           const textContent = Array.isArray(content)
             ? content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n')
@@ -332,12 +409,17 @@ export class ClaudeProvider {
 
             // Real per-response usage for telemetry (tokens_input includes the
             // full context the model read: fresh + cache writes + cache reads).
+            const fullContextTokens = computeFullContextTokens(usage);
             session.lastUsage = {
-              input: (usage.input_tokens || 0) +
-                (usage.cache_creation_input_tokens || 0) +
-                (usage.cache_read_input_tokens || 0),
+              input: fullContextTokens,
               output: usage.output_tokens || 0,
             };
+            currentContextTokens = fullContextTokens;
+
+            // #2956 — the full context the model just read. When this crosses the
+            // configured cap we reset to a fresh SDK session after the current
+            // turn's memory is saved (see the guard after processAgentResponse).
+            currentContextTokens = fullContextTokens;
 
             logger.debug('SDK', 'Token usage captured', {
               sessionId: session.sessionDbId,
@@ -380,6 +462,13 @@ export class ClaudeProvider {
             cwdTracker.lastCwd,
             modelId
           );
+
+          // Release the backfill pacing gate now that this turn is fully
+          // processed, letting the generator yield the next observation. Only
+          // active for backfill; live never waits, so it never needs releasing.
+          if (session.backfill) {
+            turnGate.release();
+          }
         }
 
         if (message.type === 'result') {
@@ -448,9 +537,16 @@ export class ClaudeProvider {
     });
   }
 
+  resetSessionForFreshStart(session: Pick<ActiveSession, 'sessionDbId' | 'memorySessionId' | 'forceInit'>): void {
+    session.memorySessionId = null;
+    session.forceInit = true;
+    this.dbManager.getSessionStore().updateMemorySessionId(session.sessionDbId, null);
+  }
+
   private async *createMessageGenerator(
     session: ActiveSession,
-    cwdTracker: { lastCwd: string | undefined }
+    cwdTracker: { lastCwd: string | undefined },
+    turnGate: TurnGate | null = null
   ): AsyncIterableIterator<SDKUserMessage> {
     const mode = ModeManager.getInstance().getActiveMode();
 
@@ -463,9 +559,10 @@ export class ClaudeProvider {
       promptType: isInitPrompt ? 'INIT' : 'CONTINUATION'
     });
 
+    const backfill = session.backfill ?? false;
     const initPrompt = isInitPrompt
-      ? buildInitPrompt(session.project, session.contentSessionId, session.userPrompt, mode)
-      : buildContinuationPrompt(session.userPrompt, session.lastPromptNumber, session.contentSessionId, mode);
+      ? buildInitPrompt(session.project, session.contentSessionId, session.userPrompt, mode, backfill)
+      : buildContinuationPrompt(session.userPrompt, session.lastPromptNumber, session.contentSessionId, mode, backfill);
 
     session.conversationHistory.push({ role: 'user', content: initPrompt });
 
@@ -498,11 +595,15 @@ export class ClaudeProvider {
         const obsPrompt = buildObservationPrompt({
           id: 0, // Not used in prompt
           tool_name: message.tool_name!,
-          tool_input: JSON.stringify(message.tool_input),
-          tool_output: JSON.stringify(message.tool_response),
+          // Already JSON text from ingestObservation — wrapping it in another
+          // JSON.stringify double-encodes the payload, so the prompt carried
+          // `{\"file_path\":...}` escape soup instead of readable JSON.
+          tool_input: message.tool_input,
+          tool_output: message.tool_response,
           created_at_epoch: Date.now(),
-          cwd: message.cwd
-        });
+          cwd: message.cwd,
+          fold_count: message.fold_count
+        }, (message.fold_count ?? 1) > 1 ? { windowSeconds: message.fold_window_seconds ?? getDedupFoldConfig().windowSeconds } : undefined);
 
         session.conversationHistory.push({ role: 'user', content: obsPrompt });
 
@@ -518,6 +619,14 @@ export class ClaudeProvider {
           parent_tool_use_id: null,
           isSynthetic: true
         };
+
+        // Backfill pacing: block until the consumer has processed this
+        // observation's turn before yielding the next, so each observation gets
+        // its own record/skip decision instead of being batch-confirmed. Only
+        // active for backfill; live never waits.
+        if (session.backfill && turnGate) {
+          await turnGate.wait();
+        }
       } else if (message.type === 'summarize') {
         const summaryPrompt = buildSummaryPrompt({
           id: session.sessionDbId,
@@ -530,7 +639,7 @@ export class ClaudeProvider {
         session.conversationHistory.push({ role: 'user', content: summaryPrompt });
 
         session.lastPromptSentAt = Date.now();
-        session.lastGeneratorSource = 'summarize';
+        session.lastGeneratorSource = message.type;
         yield {
           type: 'user',
           message: {
@@ -548,7 +657,21 @@ export class ClaudeProvider {
   private getModelId(): string {
     const settingsPath = paths.settings();
     const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
-    // Resolve $TIER:<fast|smart|simple|summary> aliases at request time (#2289).
-    return resolveTierAlias(settings.CLAUDE_MEM_MODEL, settings);
+    if (isDeepseekSelected() && isDeepseekAvailable() && settings.CLAUDE_MEM_DEEPSEEK_MODEL) {
+      return settings.CLAUDE_MEM_DEEPSEEK_MODEL;
+    }
+    return settings.CLAUDE_MEM_MODEL;
   }
+}
+
+export function isDeepseekAvailable(): boolean {
+  const settingsPath = paths.settings();
+  const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
+  return !!settings.CLAUDE_MEM_DEEPSEEK_API_KEY;
+}
+
+export function isDeepseekSelected(): boolean {
+  const settingsPath = paths.settings();
+  const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
+  return settings.CLAUDE_MEM_PROVIDER === 'deepseek';
 }

@@ -3,23 +3,17 @@
 // console.* / process.exit. logger.* calls are DIAGNOSTIC; thrown errors are
 // caught by hookCommand and routed through emitBlockingError.
 import type { EventHandler, NormalizedHookInput, HookResult } from '../types.js';
-import {
-  executeWithWorkerFallback as defaultExecuteWithWorkerFallback,
-  isWorkerFallback as defaultIsWorkerFallback,
-} from '../../shared/worker-utils.js';
+import { executeWithWorkerFallback, isWorkerFallback, consumeWorkerOutageHint } from '../../shared/worker-utils.js';
+import { withUserHint } from '../../shared/hook-io.js';
 import { getProjectContext } from '../../utils/project-name.js';
 import { logger } from '../../utils/logger.js';
 import { HOOK_EXIT_CODES } from '../../shared/hook-constants.js';
 import { shouldTrackProject as defaultShouldTrackProject } from '../../shared/should-track-project.js';
 import { loadFromFileOnce as defaultLoadFromFileOnce } from '../../shared/hook-settings.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
-import { isInternalProtocolPayload } from '../../utils/tag-stripping.js';
-import {
-  resolveRuntimeContext as defaultResolveRuntimeContext,
-  logServerFallback as defaultLogServerFallback,
-  type ServerRuntimeContext,
-} from '../../services/hooks/runtime-selector.js';
-import { isServerClientError } from '../../services/hooks/server-client.js';
+import { isInternalProtocolPayload, isInternalSystemPrompt } from '../../utils/tag-stripping.js';
+import { resolveRuntimeContext, logServerBetaFallback } from '../../services/hooks/runtime-selector.js';
+import { isServerBetaClientError } from '../../services/hooks/server-beta-client.js';
 
 interface SessionInitResponse {
   sessionDbId: number;
@@ -41,6 +35,7 @@ const defaultDependencies = {
   resolveRuntimeContext: defaultResolveRuntimeContext,
   logServerFallback: defaultLogServerFallback,
   shouldTrackProject: defaultShouldTrackProject,
+  consumeWorkerOutageHint: defaultConsumeWorkerOutageHint,
 };
 
 let dependencies = defaultDependencies;
@@ -66,14 +61,14 @@ export const sessionInitHandler: EventHandler = {
       return { continue: true, suppressOutput: true };
     }
 
-    if (rawPrompt && isInternalProtocolPayload(rawPrompt)) {
-      logger.debug('HOOK', 'session-init: skipping internal protocol payload', {
+    if (rawPrompt && (isInternalProtocolPayload(rawPrompt) || isInternalSystemPrompt(rawPrompt))) {
+      logger.debug('HOOK', 'session-init: skipping internal protocol or system payload', {
         preview: rawPrompt.slice(0, 80),
       });
       return { continue: true, suppressOutput: true };
     }
 
-    const prompt = (!rawPrompt || !rawPrompt.trim()) ? '[media prompt]' : rawPrompt;
+    const prompt = (!rawPrompt || typeof rawPrompt !== 'string' || !rawPrompt.trim()) ? '[media prompt]' : rawPrompt;
 
     const project = getProjectContext(cwd).primary;
     const platformSource = normalizePlatformSource(input.platform);
@@ -121,8 +116,10 @@ export const sessionInitHandler: EventHandler = {
       },
     );
 
-    if (dependencies.isWorkerFallback(initResult)) {
-      return { continue: true, suppressOutput: true, exitCode: HOOK_EXIT_CODES.SUCCESS };
+    if (isWorkerFallback(initResult)) {
+      const hint = consumeWorkerOutageHint(sessionId);
+      const base: HookResult = { continue: true, suppressOutput: !hint, exitCode: HOOK_EXIT_CODES.SUCCESS };
+      return hint ? withUserHint(base, hint) : base;
     }
 
     if (typeof initResult?.sessionDbId !== 'number') {

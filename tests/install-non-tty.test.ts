@@ -94,14 +94,15 @@ describe('Install Non-TTY Support', () => {
       expect(installSource).toContain("selectedIDEs = ['claude-code']");
     });
 
-    it('parses the explicit --disable-auto-memory flag for non-interactive installs', () => {
-      expect(readFileSync(join(__dirname, '..', 'src', 'npx-cli', 'index.ts'), 'utf-8'))
-        .toContain("disableAutoMemory: values['disable-auto-memory'] === true");
+    it('parses both the --disable-auto-memory and --keep-auto-memory flags', () => {
+      const indexSource = readFileSync(join(__dirname, '..', 'src', 'npx-cli', 'index.ts'), 'utf-8');
+      expect(indexSource).toContain("disableAutoMemory: argv.includes('--disable-auto-memory')");
+      expect(indexSource).toContain("keepAutoMemory: argv.includes('--keep-auto-memory')");
     });
 
-    it('documents the explicit --disable-auto-memory install flag in help output', () => {
+    it('documents the --keep-auto-memory opt-out in help output (disable is now the default)', () => {
       expect(readFileSync(join(__dirname, '..', 'src', 'npx-cli', 'index.ts'), 'utf-8'))
-        .toContain('npx claude-mem install --disable-auto-memory');
+        .toContain('npx claude-mem install --keep-auto-memory');
     });
 
     it('uses console.log for intro in non-interactive mode', () => {
@@ -143,8 +144,44 @@ describe('Install Non-TTY Support', () => {
       expect(gitignoreExcludeRegion).toContain('syncManagedFiles.has(line)');
     });
 
+    it('keeps marketplace sync deletes opt-in and preserves local user config', () => {
+      expect(syncMarketplaceSource).toContain('function deleteFlag()');
+      expect(syncMarketplaceSource).toContain("argv.includes('--force-delete')");
+      expect(syncMarketplaceSource).toContain("CLAUDE_MEM_SYNC_FORCE_DELETE === '1'");
+      expect(syncMarketplaceSource).toContain("return '--delete'");
+      expect(syncMarketplaceSource).toContain('PRESERVE_PATTERNS');
+      expect(syncMarketplaceSource).toContain("'secrets/***'");
+      expect(syncMarketplaceSource).toContain("'data/***'");
+      expect(syncMarketplaceSource).not.toContain('rsync -av --delete --exclude=.git');
+    });
+
+    it('makes marketplace sync dry-run preview every rsync phase and skip installs', () => {
+      expect(syncMarketplaceSource).toContain('function dryRunFlag()');
+      expect(syncMarketplaceSource).toContain('Marketplace sync preview:');
+      expect(syncMarketplaceSource).toContain('Cache (version ${version}) sync preview:');
+      expect(syncMarketplaceSource).toContain('--dry-run: skipping worker restart and bun installs');
+      expect(syncMarketplaceSource).toContain('const DRY_RUN = dryRunFlag();');
+      expect(syncMarketplaceSource).toContain('branch && branch !== \'main\' && !isForce && !DRY_RUN');
+      expect(syncMarketplaceSource.indexOf('const DRY_RUN = dryRunFlag();'))
+        .toBeLessThan(syncMarketplaceSource.indexOf('if (branch && branch !== \'main\''));
+      expect(syncMarketplaceSource.indexOf('if (DRY_RUN) {'))
+        .toBeLessThan(syncMarketplaceSource.indexOf("console.log('Running bun install in marketplace...')"));
+    });
+
     it('registers Codex against the durable marketplace directory', () => {
       expect(installSource).toContain('installCodexCli(marketplaceDirectory())');
+    });
+
+    it('writes the install marker into the durable marketplace plugin root for Codex hook launches', () => {
+      expect(installSource).toContain('writeInstallMarker(marketplaceDirectory(), version, bunVersion, uvVersion)');
+    });
+
+    it('repairs the durable marketplace plugin root marker as well as the cache copy', () => {
+      const repairRegion = installSource.slice(
+        installSource.indexOf('export async function runRepairCommand'),
+        installSource.indexOf('if (isInteractive) {\n    p.outro'),
+      );
+      expect(repairRegion).toContain('writeInstallMarker(marketplaceDirectory(), version, bunVersion, uvVersion)');
     });
 
     it('refreshes Codex marketplace cache after registration', () => {
@@ -152,8 +189,18 @@ describe('Install Non-TTY Support', () => {
         codexInstallerSource.indexOf('export async function installCodexCli'),
         codexInstallerSource.indexOf('export function uninstallCodexCli'),
       );
-      expect(installRegion).toContain("['plugin', 'marketplace', 'upgrade', MARKETPLACE_NAME]");
-      expect(installRegion).toContain('installed plugin cache');
+      expect(installRegion).toContain("runCodex(['plugin', 'add', CODEX_PLUGIN_ID])");
+      expect(installRegion).toContain('Installed Codex plugin cache.');
+      expect(installRegion).not.toContain('runCodexBestEffort(');
+      expect(installRegion).not.toContain("['plugin', 'marketplace', 'upgrade', MARKETPLACE_NAME]");
+    });
+
+    it('copies the install marker into the bundled marketplace plugin before Codex installs it', () => {
+      const runtimeSetupRegion = installSource.slice(
+        installSource.indexOf("title: 'Setting up runtime"),
+        installSource.indexOf("return `Runtime ready"),
+      );
+      expect(runtimeSetupRegion).toContain("writeInstallMarker(join(marketplaceDirectory(), 'plugin'), version, bunVersion, uvVersion)");
     });
 
     it('replaces stale Codex marketplace registrations from a different source', () => {
@@ -304,6 +351,13 @@ describe('Install Non-TTY Support', () => {
     it('exports InstallOptions with optional ide field', () => {
       expect(installSource).toContain('export interface InstallOptions');
       expect(installSource).toContain('ide?: string');
+    });
+
+    it('supports agy-cli as an independent provider', () => {
+      expect(installSource).toContain("'agy-cli'");
+      expect(installSource).toContain("{ value: 'agy-cli', label: 'Agy CLI (uses your Antigravity login)' }");
+      expect(installSource).toContain("CLAUDE_MEM_PROVIDER: 'agy-cli'");
+      expect(installSource).toContain('hasAgyExecutable()');
     });
   });
 

@@ -1,6 +1,6 @@
 {
   "name": "claude-mem",
-  "version": "13.10.2",
+  "version": "13.10.3-community-edge.0",
   "description": "Memory compression system for Claude Code - persist context across sessions",
   "keywords": [
     "claude",
@@ -35,6 +35,7 @@
   "files": [
     "dist",
     ".agents/plugins/marketplace.json",
+    ".claude-plugin/marketplace.json",
     ".codex-plugin",
     "plugin/.claude-plugin",
     "plugin/.codex-plugin",
@@ -48,6 +49,7 @@
     "plugin/sqlite",
     "plugin/skills",
     "plugin/ui",
+    "plugin/node_modules",
     "openclaw"
   ],
   "engines": {
@@ -80,9 +82,9 @@
     "strip-comments:check": "bun scripts/strip-comments.ts --check",
     "strip-comments:dry-run": "bun scripts/strip-comments.ts --dry-run",
     "translate-readme": "bun scripts/translate-readme/cli.ts -v -o docs/i18n README.md",
-    "translate:tier1": "npm run translate-readme -- zh zh-tw ja pt pt-br ko es de fr",
+    "translate:tier1": "npm run translate-readme -- zh zh-tw ja pt-br ko es de fr",
     "translate:tier2": "npm run translate-readme -- he ar ru pl cs nl tr uk",
-    "translate:tier3": "npm run translate-readme -- vi tl id th hi bn ur ro sv",
+    "translate:tier3": "npm run translate-readme -- vi id th hi bn ne ro sv",
     "translate:tier4": "npm run translate-readme -- it el hu fi da no",
     "translate:all": "npm run translate:tier1 & npm run translate:tier2 & npm run translate:tier3 & npm run translate:tier4 & wait",
     "bug-report": "bun scripts/bug-report/cli.ts",
@@ -160,6 +162,7 @@
     "remark-parse": "^11.0.0",
     "tree-sitter-bash": "^0.25.1",
     "tree-sitter-c": "^0.24.1",
+    "tree-sitter-c-sharp": "^0.23.5",
     "tree-sitter-cli": "^0.26.8",
     "tree-sitter-cpp": "^0.23.4",
     "tree-sitter-css": "^0.25.0",
@@ -184,6 +187,7 @@
   "trustedDependencies": [
     "esbuild",
     "tree-sitter-c",
+    "tree-sitter-c-sharp",
     "tree-sitter-cli",
     "tree-sitter-cpp",
     "tree-sitter-go",
@@ -193,5 +197,9 @@
     "tree-sitter-ruby",
     "tree-sitter-rust",
     "tree-sitter-typescript"
-  ]
+  ],
+  "allowScripts": {
+    "esbuild@0.28.1": true,
+    "esbuild@0.27.7": true
+  }
 }

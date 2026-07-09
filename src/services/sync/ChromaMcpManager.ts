@@ -1,4 +1,3 @@
-
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { execFile, execSync, spawn, type ChildProcess } from 'child_process';
@@ -7,26 +6,24 @@ import path from 'path';
 import os from 'os';
 import fs from 'fs';
 import { logger } from '../../utils/logger.js';
-import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
+import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH, paths } from '../../shared/paths.js';
 import { sanitizeEnv } from '../../supervisor/env-sanitizer.js';
 import { getSupervisor } from '../../supervisor/index.js';
-import { clearDependencyStatus, recordUvxVectorSearchUnavailable } from '../../shared/dependency-health.js';
+import { captureProcessStartToken, isPidAlive } from '../../supervisor/process-registry.js';
+import { clearDependencyStatus, recordChromaVectorSearchUnavailable, recordUvxVectorSearchUnavailable } from '../../shared/dependency-health.js';
 import { ChromaUnavailableError } from '../worker/search/errors.js';
 
 const execFileAsync = promisify(execFile);
 
 const CHROMA_MCP_CLIENT_NAME = 'claude-mem-chroma';
 const CHROMA_MCP_CLIENT_VERSION = '1.0.0';
-const MCP_CONNECTION_TIMEOUT_MS = 30_000;
-const DEFAULT_CHROMA_PREWARM_TIMEOUT_MS = 120_000;
-const CHROMA_PREWARM_TIMEOUT_SETTING = 'CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS';
-const CHROMA_PREWARM_TIMEOUT_BOUNDS = { min: 1, max: 600_000 } as const;
-const CHROMA_PREWARM_REAP_TIMEOUT_MS = 1_000;
 const RECONNECT_BACKOFF_MS = 10_000;
-const DEFAULT_CHROMA_DATA_DIR = paths.chroma();
+const CHROMA_WRITER_LOCK_FILENAME = '.claude-mem-chroma-writer.lock';
 const CHROMA_SUPERVISOR_ID = 'chroma-mcp';
-const CHROMA_OUTPUT_TAIL_MAX_CHARS = 2048;
+const DEFAULT_MCP_CONNECTION_TIMEOUT_MS = 60_000;
+const DEFAULT_MCP_PREWARM_TIMEOUT_MS = 300_000;
+const CHROMA_TIMEOUT_BOUNDS = { min: 1_000, max: 900_000 } as const;
 
 const CHROMA_MCP_PINNED_VERSION = '0.2.6';
 
@@ -65,6 +62,14 @@ class ChromaMcpConnectionCancelledError extends Error {
   }
 }
 
+interface ChromaWriterLockPayload {
+  pid: number;
+  ownerId: string;
+  dataDir: string;
+  acquiredAt: string;
+  startToken?: string | null;
+}
+
 export class ChromaMcpManager {
   private static instance: ChromaMcpManager | null = null;
   private client: Client | null = null;
@@ -72,10 +77,9 @@ export class ChromaMcpManager {
   private connected: boolean = false;
   private lastConnectionFailureTimestamp: number = 0;
   private connecting: Promise<void> | null = null;
-  private activePrewarmChild: ChildProcess | null = null;
-  private connectionGeneration: number = 0;
-  private intentionallyClosingTransports = new WeakSet<object>();
-  private static uvxAvailabilityProbe: ((command: string, env: Record<string, string>, platform: NodeJS.Platform) => boolean) | null = null;
+  private prewarmedCommandKey: string | null = null;
+  private prewarming: Promise<void> | null = null;
+  private prewarmingCommandKey: string | null = null;
 
   private constructor() {}
 
@@ -87,6 +91,8 @@ export class ChromaMcpManager {
   }
 
   private async ensureConnected(): Promise<void> {
+    await this.waitForUnexpectedCloseCleanup();
+
     if (this.connected && this.client) {
       return;
     }
@@ -134,56 +140,73 @@ export class ChromaMcpManager {
     await this.disposeCurrentSubprocess();
     this.assertConnectionNotCancelled(connectionGeneration);
 
-    const commandArgs = this.buildCommandArgs();
-    const uvxPreflightEnv = ChromaMcpManager.getUvxPreflightEnv();
+    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    const commandArgs = this.buildCommandArgs(settings);
+    const prewarmArgs = this.buildPrewarmArgs(settings);
+    const spawnEnvironment = this.getSpawnEnv();
+    const spawnCwd = this.getSpawnCwd();
+    const connectTimeoutMs = this.readBoundedTimeoutSetting(
+      settings,
+      'CLAUDE_MEM_CHROMA_CONNECT_TIMEOUT_MS',
+      DEFAULT_MCP_CONNECTION_TIMEOUT_MS
+    );
+    const prewarmTimeoutMs = this.readBoundedTimeoutSetting(
+      settings,
+      'CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS',
+      DEFAULT_MCP_PREWARM_TIMEOUT_MS
+    );
     getSupervisor().assertCanSpawn('chroma mcp');
 
-    // Spawn uvx DIRECTLY (no `cmd.exe` shell wrapper). On Windows, routing through
-    // cmd.exe makes it parse the `>`/`<` in the dep-override specs as shell
-    // redirection before uvx sees them; a shell-less spawn passes them literally.
-    // resolveUvxCommand returns the absolute uvx.exe path on Windows (Node won't
-    // PATHEXT-resolve a bare `uvx`) and bare `uvx` elsewhere (#2696).
-    const uvxSpawnCommand = ChromaMcpManager.resolveUvxCommand();
-    const uvxSpawnArgs = commandArgs;
-
-    if (!ChromaMcpManager.isUvxAvailable(uvxSpawnCommand, uvxPreflightEnv, process.platform)) {
-      const message = `uvx executable not found for chroma-mcp (${uvxSpawnCommand})`;
-      recordUvxVectorSearchUnavailable(message);
-      throw new ChromaUnavailableError(message);
-    }
-
-    const spawnEnvironment = this.getSpawnEnv(uvxPreflightEnv);
-
-    await this.prewarmChromaMcp(uvxSpawnCommand, uvxSpawnArgs, spawnEnvironment, connectionGeneration);
-    this.assertConnectionNotCancelled(connectionGeneration);
-
-    clearDependencyStatus('uvx');
-
+    // Spawn uvx directly on every platform (issue 2426). The previous Windows
+    // branch wrapped this as `cmd.exe /c uvx ...`, which made cmd.exe reassemble
+    // the argv array into a single command line and re-parse the dep-override
+    // version specifiers (`onnxruntime>=1.20`, `protobuf<7`) as I/O redirection
+    // — so `chroma-mcp` never started and every tool call closed in ~30 ms with
+    // `MCP error -32000: Connection closed`. Node's child_process.spawn (via
+    // cross-spawn) resolves `uvx` → `uvx.exe` on PATH on Windows the same way
+    // it does on POSIX, so no shell wrap is needed.
     logger.info('CHROMA_MCP', 'Connecting to chroma-mcp via MCP stdio', {
-      command: uvxSpawnCommand,
-      args: uvxSpawnArgs.join(' ')
+      command: 'uvx',
+      args: commandArgs.join(' ')
     });
 
     this.transport = new StdioClientTransport({
-      command: uvxSpawnCommand,
-      args: uvxSpawnArgs,
+      command: 'uvx',
+      args: commandArgs,
       env: spawnEnvironment,
-      cwd: os.homedir(),
+      cwd: spawnCwd,
       stderr: 'pipe'
     });
+
+      this.transport = new StdioClientTransport({
+        command: uvxSpawnCommand,
+        args: uvxSpawnArgs,
+        env: spawnEnvironment,
+        cwd: os.homedir(),
+        stderr: 'pipe'
+      });
+    } catch (error) {
+      this.releaseChromaWriterLock();
+      throw error;
+    }
     const transportStderrTail = ChromaMcpManager.captureOutputTail(this.transport.stderr);
 
-    this.client = new Client(
-      { name: CHROMA_MCP_CLIENT_NAME, version: CHROMA_MCP_CLIENT_VERSION },
-      { capabilities: {} }
-    );
-
-    const mcpConnectionPromise = this.client.connect(this.transport);
+    let mcpConnectionPromise: Promise<void>;
+    try {
+      this.client = new Client(
+        { name: CHROMA_MCP_CLIENT_NAME, version: CHROMA_MCP_CLIENT_VERSION },
+        { capabilities: {} }
+      );
+      mcpConnectionPromise = this.client.connect(this.transport);
+    } catch (error) {
+      await this.disposeCurrentSubprocess();
+      throw error;
+    }
     let timeoutId: ReturnType<typeof setTimeout>;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutId = setTimeout(
-        () => reject(new Error(`MCP connection to chroma-mcp timed out after ${MCP_CONNECTION_TIMEOUT_MS}ms`)),
-        MCP_CONNECTION_TIMEOUT_MS
+        () => reject(new Error(`MCP connection to chroma-mcp timed out after ${connectTimeoutMs}ms`)),
+        connectTimeoutMs
       );
     });
 
@@ -216,6 +239,7 @@ export class ChromaMcpManager {
 
     this.connected = true;
     this.registerManagedProcess();
+    clearDependencyStatus('chroma');
 
     logger.info('CHROMA_MCP', 'Connected to chroma-mcp successfully');
 
@@ -245,29 +269,25 @@ export class ChromaMcpManager {
       // does not use process groups. Sweep the descendant tree using the
       // captured PID — best-effort; pgrep returns nothing if everything
       // already exited (#2313).
-      if (currentTrackedPid) {
-        ChromaMcpManager.killProcessTree(currentTrackedPid).catch((error) => {
-          logger.debug('CHROMA_MCP', 'Background tree-kill after onclose finished (best-effort)', {
-            pid: currentTrackedPid,
-            error: error instanceof Error ? error.message : String(error)
-          });
-        });
-      }
+      this.scheduleUnexpectedCloseCleanup(currentTrackedPid);
     };
   }
 
-  private assertConnectionNotCancelled(connectionGeneration: number): void {
-    if (this.connectionGeneration !== connectionGeneration) {
-      throw new ChromaMcpConnectionCancelledError();
-    }
-  }
-
-  private buildCommandArgs(): string[] {
-    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const chromaMode = settings.CLAUDE_MEM_CHROMA_MODE || 'local';
+  private buildSharedCommandArgs(settings: SettingsDefaults): string[] {
     const pythonVersion = process.env.CLAUDE_MEM_PYTHON_VERSION || settings.CLAUDE_MEM_PYTHON_VERSION || '3.13';
     const launcherPrefix = ChromaMcpManager.buildLauncherPrefix(pythonVersion);
 
+    const depOverrideFlags = CHROMA_MCP_DEP_OVERRIDES.flatMap(spec => ['--with', spec]);
+    return [
+      '--python', pythonVersion,
+      ...depOverrideFlags,
+      `chroma-mcp==${CHROMA_MCP_PINNED_VERSION}`,
+    ];
+  }
+
+  private buildCommandArgs(settings: SettingsDefaults): string[] {
+    const chromaMode = settings.CLAUDE_MEM_CHROMA_MODE || 'local';
+    const args = this.buildSharedCommandArgs(settings);
     if (chromaMode === 'remote') {
       const chromaHost = settings.CLAUDE_MEM_CHROMA_HOST || '127.0.0.1';
       const chromaPort = settings.CLAUDE_MEM_CHROMA_PORT || '8000';
@@ -277,7 +297,9 @@ export class ChromaMcpManager {
       const chromaApiKey = settings.CLAUDE_MEM_CHROMA_API_KEY || '';
 
       const args = [
-        ...launcherPrefix,
+        '--python', pythonVersion,
+        ...depOverrideFlags,
+        `chroma-mcp@${CHROMA_MCP_PINNED_VERSION}`,
         '--client-type', 'http',
         '--host', chromaHost,
         '--port', chromaPort
@@ -301,185 +323,16 @@ export class ChromaMcpManager {
     }
 
     return [
-      ...launcherPrefix,
+      '--python', pythonVersion,
+      ...depOverrideFlags,
+      `chroma-mcp@${CHROMA_MCP_PINNED_VERSION}`,
       '--client-type', 'persistent',
       '--data-dir', DEFAULT_CHROMA_DATA_DIR.replace(/\\/g, '/')
     ];
   }
 
-  private static buildLauncherPrefix(pythonVersion: string): string[] {
-    const depOverrideFlags = CHROMA_MCP_DEP_OVERRIDES.flatMap(spec => ['--with', spec]);
-    return [
-      '--python', pythonVersion,
-      ...depOverrideFlags,
-      '--from', `chroma-mcp==${CHROMA_MCP_PINNED_VERSION}`,
-      'chroma-mcp',
-    ];
-  }
-
-  private static buildPrewarmCommandArgs(commandArgs: string[]): string[] {
-    const executableIndex = commandArgs.indexOf('chroma-mcp');
-    const launcherPrefix = executableIndex >= 0
-      ? commandArgs.slice(0, executableIndex + 1)
-      : commandArgs;
-    return [...launcherPrefix, '--help'];
-  }
-
-  private static parseBoundedTimeoutMs(rawValue: string | undefined): number | null {
-    if (!rawValue) {
-      return null;
-    }
-    const parsed = Number.parseInt(rawValue, 10);
-    if (
-      Number.isFinite(parsed) &&
-      parsed >= CHROMA_PREWARM_TIMEOUT_BOUNDS.min &&
-      parsed <= CHROMA_PREWARM_TIMEOUT_BOUNDS.max
-    ) {
-      return parsed;
-    }
-    return null;
-  }
-
-  private static getChromaPrewarmTimeoutMs(): number {
-    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const envValue = process.env[CHROMA_PREWARM_TIMEOUT_SETTING];
-    const settingsValue = settings[CHROMA_PREWARM_TIMEOUT_SETTING];
-
-    const parsed = ChromaMcpManager.parseBoundedTimeoutMs(envValue ?? settingsValue);
-    if (parsed !== null) {
-      return parsed;
-    }
-
-    if (envValue !== undefined || settingsValue) {
-      logger.warn('CHROMA_MCP', `Invalid ${CHROMA_PREWARM_TIMEOUT_SETTING}, using default`, {
-        value: envValue ?? settingsValue,
-        min: CHROMA_PREWARM_TIMEOUT_BOUNDS.min,
-        max: CHROMA_PREWARM_TIMEOUT_BOUNDS.max
-      });
-    }
-    return DEFAULT_CHROMA_PREWARM_TIMEOUT_MS;
-  }
-
-  private static captureOutputTail(
-    stream: { on(event: 'data', listener: (chunk: Buffer | string | Uint8Array) => void): unknown } | null | undefined,
-  ): () => string {
-    let tail = '';
-    stream?.on('data', (chunk: Buffer | string | Uint8Array) => {
-      const text = Buffer.isBuffer(chunk)
-        ? chunk.toString()
-        : chunk instanceof Uint8Array
-          ? Buffer.from(chunk).toString()
-          : String(chunk);
-      tail = (tail + text).slice(-CHROMA_OUTPUT_TAIL_MAX_CHARS);
-    });
-    return () => tail.trim();
-  }
-
-  private async prewarmChromaMcp(
-    command: string,
-    commandArgs: string[],
-    env: Record<string, string>,
-    connectionGeneration: number,
-  ): Promise<void> {
-    this.assertConnectionNotCancelled(connectionGeneration);
-
-    const args = ChromaMcpManager.buildPrewarmCommandArgs(commandArgs);
-    const timeoutMs = ChromaMcpManager.getChromaPrewarmTimeoutMs();
-
-    logger.info('CHROMA_MCP', 'Prewarming chroma-mcp uvx environment', {
-      command,
-      args: args.join(' '),
-      timeoutMs
-    });
-
-    const child = spawn(command, args, {
-      cwd: os.homedir(),
-      env,
-      shell: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: process.platform === 'win32',
-    });
-    this.activePrewarmChild = child;
-
-    const stdoutTail = ChromaMcpManager.captureOutputTail(child.stdout);
-    const stderrTail = ChromaMcpManager.captureOutputTail(child.stderr);
-
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    const exitPromise = new Promise<void>((resolve, reject) => {
-      child.once('error', (error) => {
-        if (this.connectionGeneration !== connectionGeneration) {
-          reject(new ChromaMcpConnectionCancelledError());
-          return;
-        }
-        reject(error);
-      });
-      child.once('close', (code: number | null, signal: NodeJS.Signals | null) => {
-        if (this.connectionGeneration !== connectionGeneration) {
-          reject(new ChromaMcpConnectionCancelledError());
-          return;
-        }
-        if (code === 0) {
-          resolve();
-          return;
-        }
-        reject(new Error(`chroma-mcp prewarm exited with code ${code ?? 'null'}${signal ? ` signal ${signal}` : ''}`));
-      });
-    });
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(
-        () => reject(new Error(`chroma-mcp prewarm timed out after ${timeoutMs}ms`)),
-        timeoutMs
-      );
-    });
-
-    try {
-      await Promise.race([exitPromise, timeoutPromise]);
-      this.assertConnectionNotCancelled(connectionGeneration);
-      logger.debug('CHROMA_MCP', 'chroma-mcp uvx prewarm completed');
-    } catch (error) {
-      if (error instanceof ChromaMcpConnectionCancelledError) {
-        logger.debug('CHROMA_MCP', 'chroma-mcp uvx prewarm cancelled during shutdown');
-        throw error;
-      }
-      this.assertConnectionNotCancelled(connectionGeneration);
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const pid = child.pid;
-      const stdout = stdoutTail();
-      const stderr = stderrTail();
-      logger.warn('CHROMA_MCP', 'chroma-mcp uvx prewarm failed', {
-        command,
-        args: args.join(' '),
-        timeoutMs,
-        ...(pid ? { pid } : {}),
-        error: errorMessage,
-        ...(stdout ? { stdoutTail: stdout } : {}),
-        ...(stderr ? { stderrTail: stderr } : {})
-      });
-
-      if (pid) {
-        try {
-          await ChromaMcpManager.killProcessTree(pid);
-        } catch (killError) {
-          logger.debug('CHROMA_MCP', 'prewarm process tree kill finished (best-effort)', {
-            pid,
-            error: killError instanceof Error ? killError.message : String(killError)
-          });
-        }
-      } else {
-        try { child.kill('SIGKILL'); } catch { /* already dead */ }
-      }
-
-      const unavailableMessage = `chroma-mcp prewarm failed: ${errorMessage}`;
-      recordUvxVectorSearchUnavailable(unavailableMessage);
-      throw new ChromaUnavailableError(unavailableMessage, error instanceof Error ? error : undefined);
-    } finally {
-      if (timeoutId) {
-        clearTimeout(timeoutId);
-      }
-      if (this.activePrewarmChild === child) {
-        this.activePrewarmChild = null;
-      }
-    }
+  private buildPrewarmArgs(settings: SettingsDefaults): string[] {
+    return [...this.buildSharedCommandArgs(settings), '--help'];
   }
 
   async callTool(toolName: string, toolArguments: Record<string, unknown>): Promise<unknown> {
@@ -660,6 +513,7 @@ export class ChromaMcpManager {
     if (trackedPid) {
       getSupervisor().unregisterProcess(CHROMA_SUPERVISOR_ID);
     }
+    this.releaseChromaWriterLock();
 
     this.client = null;
     this.transport = null;
@@ -733,9 +587,11 @@ export class ChromaMcpManager {
    */
   async stop(): Promise<void> {
     this.connectionGeneration += 1;
+    await this.waitForUnexpectedCloseCleanup();
 
     if (!this.client && !this.transport && !this.activePrewarmChild) {
       logger.debug('CHROMA_MCP', 'No active MCP connection to stop');
+      this.releaseChromaWriterLock();
       this.connecting = null;
       return;
     }
@@ -885,6 +741,121 @@ export class ChromaMcpManager {
       await ChromaMcpManager.instance.stop();
     }
     ChromaMcpManager.instance = null;
+  }
+
+  private async ensurePrewarmed(
+    spawnConfig: { command: string; args: string[]; env: Record<string, string>; cwd: string; timeoutMs: number }
+  ): Promise<void> {
+    const commandKey = JSON.stringify({ command: spawnConfig.command, args: spawnConfig.args });
+    if (this.prewarmedCommandKey === commandKey) {
+      return;
+    }
+
+    if (this.prewarming && this.prewarmingCommandKey === commandKey) {
+      await this.prewarming;
+      return;
+    }
+
+    this.prewarmingCommandKey = commandKey;
+    this.prewarming = this.runPrewarm(spawnConfig)
+      .then(() => {
+        this.prewarmedCommandKey = commandKey;
+      })
+      .finally(() => {
+        this.prewarming = null;
+        this.prewarmingCommandKey = null;
+      });
+
+    await this.prewarming;
+  }
+
+  private async runPrewarm(
+    spawnConfig: { command: string; args: string[]; env: Record<string, string>; cwd: string; timeoutMs: number }
+  ): Promise<void> {
+    logger.info('CHROMA_MCP', 'Prewarming chroma-mcp uvx environment before MCP connect', {
+      command: spawnConfig.command,
+      args: spawnConfig.args.join(' '),
+      timeoutMs: spawnConfig.timeoutMs
+    });
+
+    // Use spawn (not execFile) so we can call killProcessTree on timeout.
+    // execFile's built-in timeout only sends SIGTERM to the direct uvx child;
+    // the uv/Python grandchildren spawned during a cold-cache install are
+    // orphaned. killProcessTree walks the full descendant set (POSIX pgrep -P
+    // recursion; Windows taskkill /T) before signaling.
+    const child = spawn(spawnConfig.command, spawnConfig.args, {
+      env: spawnConfig.env,
+      cwd: spawnConfig.cwd,
+      detached: true,   // POSIX: new process group so kill(-pgid) reaches entire tree
+      windowsHide: true,
+      stdio: 'pipe',
+    });
+    child.unref();      // don't prevent our process from exiting if prewarm is abandoned
+
+    const pid = child.pid;
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+
+      const settle = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+
+      const timer = setTimeout(() => {
+        settle(() => {
+          void (async () => {
+            if (pid != null) {
+              await ChromaMcpManager.killProcessTree(pid).catch(() => undefined);
+            }
+            reject(new Error(`chroma-mcp prewarm timed out after ${spawnConfig.timeoutMs}ms`));
+          })();
+        });
+      }, spawnConfig.timeoutMs);
+
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        settle(() => {
+          if (code === 0) {
+            resolve();
+          } else if (code === null) {
+            // killed by an external signal before our timeout fired
+            reject(new Error('chroma-mcp prewarm terminated by signal'));
+          } else {
+            reject(new Error(`chroma-mcp prewarm failed with exit code ${code}`));
+          }
+        });
+      });
+
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        settle(() => reject(new Error(`chroma-mcp prewarm failed: ${error.message}`)));
+      });
+    });
+  }
+
+  private readBoundedTimeoutSetting(
+    settings: SettingsDefaults,
+    key: 'CLAUDE_MEM_CHROMA_CONNECT_TIMEOUT_MS' | 'CLAUDE_MEM_CHROMA_PREWARM_TIMEOUT_MS',
+    defaultValue: number
+  ): number {
+    const parsed = Number.parseInt(settings[key], 10);
+    if (Number.isFinite(parsed) && parsed >= CHROMA_TIMEOUT_BOUNDS.min && parsed <= CHROMA_TIMEOUT_BOUNDS.max) {
+      return parsed;
+    }
+
+    logger.warn('CHROMA_MCP', `Invalid ${key}, using default`, {
+      value: settings[key],
+      min: CHROMA_TIMEOUT_BOUNDS.min,
+      max: CHROMA_TIMEOUT_BOUNDS.max,
+      defaultValue,
+    });
+    return defaultValue;
+  }
+
+  private getSpawnCwd(): string {
+    return os.homedir();
   }
 
   private getCombinedCertPath(): string | undefined {

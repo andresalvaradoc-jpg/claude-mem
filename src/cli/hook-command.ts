@@ -15,6 +15,8 @@ import {
   recordWorkerUnreachable,
   setActiveHookType,
   getActiveHookType,
+  setActivePlatform,
+  activePlatformNeverBlocks,
 } from '../shared/worker-utils.js';
 import { captureCliEvent } from '../services/telemetry/cli-telemetry.js';
 import { logger } from '../utils/logger.js';
@@ -105,6 +107,10 @@ export async function hookCommand(platform: string, event: string, options: Hook
   // Register the hook event for the threshold-gated hook_failed telemetry
   // (closed enum enforced inside; non-enum events just omit hook_type).
   setActiveHookType(event);
+  // Register the platform so the fail-loud exit-2 paths (here and in
+  // recordWorkerUnreachable) can degrade to diagnostics on hosts where
+  // exit 2 has blocking semantics (Kiro CLI).
+  setActivePlatform(platform);
 
   // Hook IO Discipline (issue #2292):
   // We BUFFER stderr during handler execution so that unsolicited writes from
@@ -141,10 +147,11 @@ export async function hookCommand(platform: string, event: string, options: Hook
       // EXIT_SIGNAL per CLAUDE.md: transient worker errors exit 0 to avoid
       // Windows Terminal tab accumulation. The fail-loud counter (worker-utils
       // recordWorkerUnreachable) handles the surface-after-N-failures path and
-      // emits the threshold-gated hook_failed telemetry internally. Awaited:
+      // emits the threshold-gated hook_failed telemetry internally; the
+      // summarize handler is exempt from its exit-2 path (#3161). Awaited:
       // when the count JUST reaches the threshold it sends the event and then
       // exits 2; exitGraceful below would kill a pending POST mid-flight.
-      await recordWorkerUnreachable();
+      await recordWorkerUnreachable(options);
       exitGraceful(options);
       return HOOK_EXIT_CODES.SUCCESS;
     }
@@ -162,12 +169,25 @@ export async function hookCommand(platform: string, event: string, options: Hook
         threshold_tripped: false,
       });
     }
+    // #3161: summarize (Stop) must never see exit 2 — a deterministic throw
+    // here (adapter/stdin/handler) would otherwise loop every session end.
+    // emitBlockingError's neverBlock downgrades the exit code only; the model
+    // still needs a valid stdout envelope, which buildNoOpResult supplies.
+    const neverBlock = event === 'summarize';
+    if (neverBlock) {
+      emitModelContext(adapter, buildNoOpResult(event));
+    }
     // BLOCKING_FEEDBACK: flush the buffered logger.error line to stderr and
-    // exit 2 so the model receives it per Claude Code's hook contract.
+    // exit 2 so the model receives it per Claude Code's hook contract (unless
+    // neverBlock vetoes the exit).
     emitBlockingError(
       `Hook error: ${error instanceof Error ? error.message : String(error)}`,
-      options,
+      { ...options, neverBlock },
     );
+    if (neverBlock) {
+      exitGraceful(options);
+      return HOOK_EXIT_CODES.SUCCESS;
+    }
     return HOOK_EXIT_CODES.BLOCKING_ERROR;
   } finally {
     stderrBuffer.restore();

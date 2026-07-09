@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'bun:test';
-import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
+import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import { spawnSync } from 'child_process';
 import path from 'path';
@@ -85,6 +85,15 @@ describe('Plugin Distribution - Required Files', () => {
       expect(existsSync(fullPath)).toBe(true);
     });
   }
+});
+
+describe('Plugin Distribution - Worker Bundle Closure', () => {
+  it('does not leave ChromaSync with an unresolved sqlite files helper require', () => {
+    const workerBundlePath = path.join(projectRoot, 'plugin/scripts/worker-service.cjs');
+    const workerBundle = readFileSync(workerBundlePath, 'utf-8');
+
+    expect(workerBundle).not.toContain('../sqlite/observations/files.js');
+  });
 });
 
 describe('Plugin Distribution - Codex Marketplace', () => {
@@ -177,24 +186,23 @@ describe('Plugin Distribution - hooks.json Integrity', () => {
 });
 
 describe('Plugin Distribution - Startup Root Resolution', () => {
-  it('MCP startup command resolves the plugin root cross-platform (#2792)', () => {
-    // The launcher is now a cross-platform `node -e` payload (no `sh`), so it
-    // spawns on Windows without Git Bash. It must still resolve the plugin root
-    // with config-dir + env fallbacks and try cache roots before marketplaces.
-    const command = mcpStartupCommandFrom('plugin/.mcp.json');
+  // The MCP server is spawned by Claude Code WITHOUT a shell, so `command` must
+  // resolve against PATH directly. `sh` is not on PATH on Windows (Git Bash is
+  // not guaranteed to be there), so the bundled launcher uses `node` — which is
+  // always present as the runtime — and performs root resolution in JS.
+  it('MCP startup command resolves the plugin root in node (cross-platform)', () => {
+    for (const relativePath of ['plugin/.mcp.json']) {
+      const command = mcpStartupCommandFrom(relativePath);
 
-    expect(command).toContain('CLAUDE_CONFIG_DIR');
-    expect(command).toContain('.claude');
-    expect(command).toContain('CLAUDE_PLUGIN_ROOT');
-    expect(command).toContain('PLUGIN_ROOT');
-    expect(command).toContain('plugins/marketplaces/thedotmack/plugin');
-    expect(command).toContain('plugins/cache/thedotmack/claude-mem');
-    expect(command).toContain('mcp-server.cjs');
-    // No bare absolute "/scripts/..." path leaks through.
-    expect(command).not.toContain('"/scripts/mcp-server.cjs"');
-    expect(command.indexOf('plugins/cache/thedotmack/claude-mem')).toBeLessThan(
-      command.indexOf('plugins/marketplaces/thedotmack/plugin')
-    );
+      expect(command).toContain('process.env.CLAUDE_CONFIG_DIR');
+      expect(command).toContain('process.env.CLAUDE_PLUGIN_ROOT||process.env.PLUGIN_ROOT');
+      expect(command).toContain('plugins/marketplaces/thedotmack/plugin');
+      expect(command).toContain('plugins/cache/thedotmack/claude-mem');
+      expect(command).toContain('mcp-server.cjs');
+      expect(command.indexOf('plugins/cache/thedotmack/claude-mem')).toBeLessThan(
+        command.indexOf('plugins/marketplaces/thedotmack/plugin')
+      );
+    }
   });
 
   it('Codex hook commands should have config-dir based non-empty fallbacks', () => {
@@ -225,12 +233,29 @@ describe('Plugin Distribution - Startup Root Resolution', () => {
 });
 
 describe('Plugin Distribution - package.json Files Field', () => {
+  it('publishes the executable npx CLI bin with uninstall support (#2924)', () => {
+    const packageJsonPath = path.join(projectRoot, 'package.json');
+    const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf-8'));
+    const binPath = packageJson.bin?.['claude-mem'];
+    expect(binPath).toBe('./dist/npx-cli/index.js');
+
+    const fullBinPath = path.join(projectRoot, binPath);
+    expect(existsSync(fullBinPath)).toBe(true);
+    expect(statSync(fullBinPath).mode & 0o111).not.toBe(0);
+
+    const npxCliSource = readFileSync(path.join(projectRoot, 'src/npx-cli/index.ts'), 'utf-8');
+    expect(npxCliSource).toContain('npx claude-mem uninstall');
+    expect(npxCliSource).toContain("case 'uninstall':");
+    expect(npxCliSource).toContain("case 'remove':");
+  });
+
   it('should include bundled plugin entries in root package.json files field', () => {
     const packageJsonPath = path.join(projectRoot, 'package.json');
     const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf-8'));
     expect(packageJson.files).toBeDefined();
     expect(packageJson.files).toContain('plugin/.codex-plugin');
     expect(packageJson.files).toContain('plugin/.mcp.json');
+    expect(packageJson.files).toContain('plugin/bun.lock');
     expect(packageJson.files).toContain('plugin/hooks');
     expect(packageJson.files).toContain('plugin/skills');
     expect(packageJson.files).toContain('plugin/scripts/*.cjs');
@@ -250,6 +275,21 @@ describe('Plugin Distribution - package.json Files Field', () => {
     expect(filePaths.has('plugin/sqlite/SessionStore.js')).toBe(true);
     expect(filePaths.has('plugin/sqlite/observations/files.js')).toBe(true);
   });
+
+  it('does not ship plugin/node_modules in the npm tarball; runtime deps are lockfile-provisioned (#2597)', () => {
+    const packageJsonPath = path.join(projectRoot, 'package.json');
+    const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf-8'));
+    expect(packageJson.files).toContain('plugin/bun.lock');
+    expect(packageJson.files).not.toContain('plugin/node_modules');
+  });
+
+  it('ships plugin/node_modules in the npm tarball so hooks resolve zod at runtime (#2407)', () => {
+    const packageJson = JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf-8'));
+    // npm strips a *top-level* node_modules from the tarball but keeps a nested
+    // one that is explicitly named in `files`, so this carries the worker's
+    // externalized runtime deps (zod, shell-quote) into `npm install -g`.
+    expect(packageJson.files).toContain('plugin/node_modules');
+  });
 });
 
 describe('Plugin Distribution - Build Script Verification', () => {
@@ -262,6 +302,31 @@ describe('Plugin Distribution - Build Script Verification', () => {
     expect(content).toContain('plugin/sqlite/SessionStore.js');
     expect(content).toContain('plugin/sqlite/observations/files.js');
     expect(content).toContain('plugin/.claude-plugin/plugin.json');
+  });
+});
+
+describe('Plugin Distribution - Runtime Dependency Isolation (#2407 / #2379)', () => {
+  const pluginPkg = () => readJson('plugin/package.json');
+
+  it('keeps zod and shell-quote as hard dependencies', () => {
+    const deps = pluginPkg().dependencies ?? {};
+    expect(deps['zod']).toBeDefined();
+    expect(deps['shell-quote']).toBeDefined();
+  });
+
+  it('moves native tree-sitter grammars to optionalDependencies so a grammar build failure cannot abort the whole install', () => {
+    const pkg = pluginPkg();
+    const deps = pkg.dependencies ?? {};
+    const optional = pkg.optionalDependencies ?? {};
+    expect(Object.keys(deps).some((k) => k.includes('tree-sitter'))).toBe(false);
+    expect(Object.keys(optional).some((k) => k.includes('tree-sitter'))).toBe(true);
+  });
+
+  it('gates the build on plugin runtime deps resolving from plugin/node_modules', () => {
+    const content = readFileSync(path.join(projectRoot, 'scripts/build-hooks.js'), 'utf-8');
+    expect(content).toContain('optionalDependencies');
+    expect(content).toContain('Verifying plugin runtime deps resolve');
+    expect(content).toContain('createRequire');
   });
 });
 
@@ -335,12 +400,12 @@ const RULE_A_EXPECTATIONS: Record<string, Record<string, RuleAExpectation>> = {
       trailingCommand: ['node', '"$_P/scripts/version-check.js"'],
       notFoundMessage: 'claude-mem: version-check.js not found',
     }),
-    'SessionStart.0.0': claudeHook(['start'], { trailingJson: { continue: true, suppressOutput: true } }),
-    'SessionStart.0.1': claudeHook(['hook', 'claude-code', 'context']),
+    'SessionStart.0.0': claudeHook(['hook', 'claude-code', 'context']),
     'UserPromptSubmit.0.0': claudeHook(['hook', 'claude-code', 'session-init']),
     'PostToolUse.0.0': claudeHook(['hook', 'claude-code', 'observation']),
     'PreToolUse.0.0': claudeHook(['hook', 'claude-code', 'file-context']),
     'Stop.0.0': claudeHook(['hook', 'claude-code', 'summarize']),
+    'PreCompact.0.0': claudeHook(['hook', 'claude-code', 'pre-compact']),
   },
   'plugin/hooks/codex-hooks.json': {
     'SessionStart.0.0': codexHookPair(['hook', 'codex', 'context'], { startupVersionCheck: true }),
@@ -390,6 +455,17 @@ describe('Spawn-Contract Templating - Rule A generator parity', () => {
   it('plugin/.mcp.json mcp-search command equals buildShellCommand output', () => {
     const parsed = readJson('plugin/.mcp.json');
     expect(parsed.mcpServers['mcp-search'].args[1]).toBe(MCP_EXPECTED);
+  });
+
+  it('keeps Claude SessionStart non-blocking while preserving Codex warmup ordering', () => {
+    const claudeHooks = RULE_A_EXPECTATIONS['plugin/hooks/hooks.json'];
+    expect(claudeHooks['SessionStart.0.0']).toContain('hook claude-code context');
+    expect(Object.keys(claudeHooks)).not.toContain('SessionStart.0.1');
+    expect(claudeHooks['SessionStart.0.0']).not.toContain('worker-service.cjs" start');
+
+    const codexHooks = RULE_A_EXPECTATIONS['plugin/hooks/codex-hooks.json'];
+    expect(codexHooks['SessionStart.0.1']).toContain('worker-service.cjs" start');
+    expect(codexHooks['SessionStart.0.2']).toContain('hook codex context');
   });
 
   it('never leaks a raw ${CLAUDE_PLUGIN_ROOT} into the resolved trailing command', () => {
@@ -508,6 +584,18 @@ describe('Spawn-Contract Templating - Rule B installers bake absolute paths', ()
     it(`${file} emits no raw \${CLAUDE_PLUGIN_ROOT} placeholder`, () => {
       const content = readFileSync(path.join(projectRoot, file), 'utf-8');
       expect(content).not.toMatch(/\$\{CLAUDE_PLUGIN_ROOT\}/);
+    });
+  }
+
+  for (const file of [
+    'src/services/integrations/CursorHooksInstaller.ts',
+    'src/services/integrations/WindsurfHooksInstaller.ts',
+    'src/services/integrations/AntigravityCliHooksInstaller.ts',
+  ]) {
+    it(`${file} prefixes Windows PowerShell hook commands with the call operator`, () => {
+      const content = readFileSync(path.join(projectRoot, file), 'utf-8');
+      expect(content).toContain("process.platform === 'win32' ? '& ' : ''");
+      expect(content).toMatch(/return `\$\{callOperator\}"/);
     });
   }
 

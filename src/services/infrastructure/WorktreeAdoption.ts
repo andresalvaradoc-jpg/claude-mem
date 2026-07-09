@@ -5,6 +5,7 @@ import { spawnSync } from 'child_process';
 import { logger } from '../../utils/logger.js';
 import { getProjectContext } from '../../utils/project-name.js';
 import { ChromaSync } from '../sync/ChromaSync.js';
+import { applySqliteBusyTimeout } from '../sqlite/connection.js';
 import { paths } from '../../shared/paths.js';
 import { openConfiguredSqliteDatabase } from '../sqlite/connection.js';
 
@@ -41,7 +42,8 @@ function gitCapture(cwd: string, args: string[]): string | null {
   const startTime = Date.now();
   const r = spawnSync('git', ['-C', cwd, ...args], {
     encoding: 'utf8',
-    timeout: GIT_TIMEOUT_MS
+    timeout: GIT_TIMEOUT_MS,
+    windowsHide: true,
   });
   const duration = Date.now() - startTime;
   
@@ -182,7 +184,8 @@ export async function adoptMergedWorktrees(opts: {
 
   let db: import('bun:sqlite').Database | null = null;
   try {
-    db = openConfiguredSqliteDatabase(dbPath);
+    const { Database } = require('bun:sqlite') as typeof import('bun:sqlite');
+    db = applySqliteBusyTimeout(new Database(dbPath));
 
     interface ColumnInfo { name: string }
     const obsColumns = db
@@ -327,7 +330,7 @@ export async function adoptMergedWorktreesForAllKnownRepos(opts: {
   let db: import('bun:sqlite').Database | null = null;
   try {
     const { Database } = require('bun:sqlite') as typeof import('bun:sqlite');
-    db = new Database(dbPath, { readonly: true });
+    db = applySqliteBusyTimeout(new Database(dbPath, { readonly: true }));
 
     const hasPending = db.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='pending_messages'"

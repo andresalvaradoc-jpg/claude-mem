@@ -2,7 +2,7 @@ import React, { useState, useCallback, useEffect } from 'react';
 import type { Settings } from '../types';
 import { TerminalPreview } from './TerminalPreview';
 import { useContextPreview } from '../hooks/useContextPreview';
-import { DEFAULT_SETTINGS } from '../constants/settings';
+import { useI18n } from '../i18n/I18nContext';
 
 interface ContextSettingsModalProps {
   isOpen: boolean;
@@ -127,6 +127,7 @@ export function ContextSettingsModal({
   saveStatus
 }: ContextSettingsModalProps) {
   const [formState, setFormState] = useState<Settings>(settings);
+  const { t } = useI18n();
 
   useEffect(() => {
     setFormState(settings);
@@ -176,10 +177,10 @@ export function ContextSettingsModal({
       <div className="context-settings-modal" onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div className="modal-header">
-          <h2>Settings</h2>
+          <h2>{t('settings.title')}</h2>
           <div className="header-controls">
             <label className="preview-selector">
-              Source:
+              {t('settings.source')}
               <select
                 value={selectedSource || ''}
                 onChange={(e) => setSelectedSource(e.target.value)}
@@ -191,7 +192,7 @@ export function ContextSettingsModal({
               </select>
             </label>
             <label className="preview-selector">
-              Project:
+              {t('settings.project')}
               <select
                 value={selectedProject || ''}
                 onChange={(e) => setSelectedProject(e.target.value)}
@@ -205,7 +206,7 @@ export function ContextSettingsModal({
             <button
               onClick={onClose}
               className="modal-close-btn"
-              title="Close (Esc)"
+              title={t('settings.closeEsc')}
             >
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <line x1="18" y1="6" x2="6" y2="18" />
@@ -222,7 +223,7 @@ export function ContextSettingsModal({
             <div className="preview-content">
               {error ? (
                 <div style={{ color: '#ff6b6b' }}>
-                  Error loading preview: {error}
+                  {t('settings.errorLoadingPreview')}{error}
                 </div>
               ) : (
                 <TerminalPreview content={preview} isLoading={isLoading} />
@@ -234,12 +235,12 @@ export function ContextSettingsModal({
           <div className="settings-column">
             {/* Section 1: Loading */}
             <CollapsibleSection
-              title="Loading"
-              description="How many observations to inject"
+              title={t('settings.loading')}
+              description={t('settings.loadingDesc')}
             >
               <FormField
-                label="Observations"
-                tooltip="Number of recent observations to include in context (1-200)"
+                label={t('settings.observations')}
+                tooltip={t('settings.observationsTip')}
               >
                 <input
                   type="number"
@@ -250,8 +251,8 @@ export function ContextSettingsModal({
                 />
               </FormField>
               <FormField
-                label="Sessions"
-                tooltip="Number of recent sessions to pull observations from (1-50)"
+                label={t('settings.sessions')}
+                tooltip={t('settings.sessionsTip')}
               >
                 <input
                   type="number"
@@ -265,14 +266,14 @@ export function ContextSettingsModal({
 
             {/* Section 2: Display */}
             <CollapsibleSection
-              title="Display"
-              description="What to show in context tables"
+              title={t('settings.display')}
+              description={t('settings.displayDesc')}
             >
               <div className="display-subsection">
-                <span className="subsection-label">Full Observations</span>
+                <span className="subsection-label">{t('settings.fullObservations')}</span>
                 <FormField
-                  label="Count"
-                  tooltip="How many observations show expanded details (0-20)"
+                  label={t('settings.count')}
+                  tooltip={t('settings.countTip')}
                 >
                   <input
                     type="number"
@@ -283,40 +284,40 @@ export function ContextSettingsModal({
                   />
                 </FormField>
                 <FormField
-                  label="Field"
-                  tooltip="Which field to expand for full observations"
+                  label={t('settings.field')}
+                  tooltip={t('settings.fieldTip')}
                 >
                   <select
                     value={formState.CLAUDE_MEM_CONTEXT_FULL_FIELD || 'narrative'}
                     onChange={(e) => updateSetting('CLAUDE_MEM_CONTEXT_FULL_FIELD', e.target.value)}
                   >
-                    <option value="narrative">Narrative</option>
-                    <option value="facts">Facts</option>
+                    <option value="narrative">{t('settings.narrative')}</option>
+                    <option value="facts">{t('settings.facts')}</option>
                   </select>
                 </FormField>
               </div>
 
               <div className="display-subsection">
-                <span className="subsection-label">Token Economics</span>
+                <span className="subsection-label">{t('settings.tokenEconomics')}</span>
                 <div className="toggle-group">
                   <ToggleSwitch
                     id="show-read-tokens"
-                    label="Read cost"
-                    description="Tokens to read this observation"
+                    label={t('settings.readCost')}
+                    description={t('settings.readCostDesc')}
                     checked={formState.CLAUDE_MEM_CONTEXT_SHOW_READ_TOKENS === 'true'}
                     onChange={() => toggleBoolean('CLAUDE_MEM_CONTEXT_SHOW_READ_TOKENS')}
                   />
                   <ToggleSwitch
                     id="show-work-tokens"
-                    label="Work investment"
-                    description="Tokens spent creating this observation"
+                    label={t('settings.workInvestment')}
+                    description={t('settings.workInvestmentDesc')}
                     checked={formState.CLAUDE_MEM_CONTEXT_SHOW_WORK_TOKENS === 'true'}
                     onChange={() => toggleBoolean('CLAUDE_MEM_CONTEXT_SHOW_WORK_TOKENS')}
                   />
                   <ToggleSwitch
                     id="show-savings-amount"
-                    label="Savings"
-                    description="Total tokens saved by reusing context"
+                    label={t('settings.savings')}
+                    description={t('settings.savingsDesc')}
                     checked={formState.CLAUDE_MEM_CONTEXT_SHOW_SAVINGS_AMOUNT === 'true'}
                     onChange={() => toggleBoolean('CLAUDE_MEM_CONTEXT_SHOW_SAVINGS_AMOUNT')}
                   />
@@ -326,13 +327,13 @@ export function ContextSettingsModal({
 
             {/* Section 4: Advanced */}
             <CollapsibleSection
-              title="Advanced"
-              description="AI provider and model selection"
+              title={t('settings.advanced')}
+              description={t('settings.advancedDesc')}
               defaultOpen={false}
             >
               <FormField
                 label="AI Provider"
-                tooltip="Choose between Claude (via Agent SDK) or Gemini (via REST API)"
+                tooltip="Provider for generating observations: Claude, Gemini API, Antigravity Agy CLI, or OpenRouter"
               >
                 <select
                   value={formState.CLAUDE_MEM_PROVIDER || 'claude'}
@@ -340,42 +341,124 @@ export function ContextSettingsModal({
                 >
                   <option value="claude">Claude (uses your Claude account)</option>
                   <option value="gemini">Gemini (uses API key)</option>
+                  <option value="agy-cli">Agy CLI (uses your Antigravity login)</option>
                   <option value="openrouter">OpenRouter (multi-model)</option>
                 </select>
               </FormField>
 
               {formState.CLAUDE_MEM_PROVIDER === 'claude' && (
                 <FormField
-                  label="Claude Model"
-                  tooltip="Claude model used for generating observations"
+                  label={t('settings.claudeModel')}
+                  tooltip={t('settings.claudeModelTip')}
                 >
                   <select
                     value={formState.CLAUDE_MEM_MODEL || 'haiku'}
                     onChange={(e) => updateSetting('CLAUDE_MEM_MODEL', e.target.value)}
                   >
-                    <option value="haiku">haiku (fastest)</option>
-                    <option value="sonnet">sonnet (balanced)</option>
-                    <option value="opus">opus (highest quality)</option>
+                    <option value="haiku">{t('settings.modelHaiku')}</option>
+                    <option value="sonnet">{t('settings.modelSonnet')}</option>
+                    <option value="opus">{t('settings.modelOpus')}</option>
                   </select>
                 </FormField>
+              )}
+
+              {formState.CLAUDE_MEM_PROVIDER === 'codex' && (
+                <>
+                  <FormField
+                    label="Codex Model"
+                    tooltip="Codex model passed to `codex exec --model`"
+                  >
+                    <input
+                      type="text"
+                      value={formState.CLAUDE_MEM_CODEX_MODEL || 'gpt-5.3-codex-spark'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_CODEX_MODEL', e.target.value)}
+                      placeholder="gpt-5.3-codex-spark"
+                    />
+                  </FormField>
+                  <FormField
+                    label="Codex CLI Path"
+                    tooltip="Codex executable path; leave as codex when it is on PATH"
+                  >
+                    <input
+                      type="text"
+                      value={formState.CLAUDE_MEM_CODEX_PATH || 'codex'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_CODEX_PATH', e.target.value)}
+                      placeholder="codex"
+                    />
+                  </FormField>
+                  <FormField
+                    label="Codex Reasoning Effort"
+                    tooltip="Optional Codex reasoning effort passed to codex exec"
+                  >
+                    <select
+                      value={formState.CLAUDE_MEM_CODEX_REASONING_EFFORT || ''}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_CODEX_REASONING_EFFORT', e.target.value)}
+                    >
+                      <option value="">model default</option>
+                      <option value="minimal">minimal</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                      <option value="xhigh">xhigh</option>
+                    </select>
+                  </FormField>
+                  <FormField
+                    label="Codex Context Messages"
+                    tooltip="Maximum recent messages sent to codex exec"
+                  >
+                    <input
+                      type="number"
+                      min="1"
+                      max="100"
+                      value={formState.CLAUDE_MEM_CODEX_MAX_CONTEXT_MESSAGES || '20'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_CODEX_MAX_CONTEXT_MESSAGES', e.target.value)}
+                    />
+                  </FormField>
+                  <FormField
+                    label="Codex Max Tokens"
+                    tooltip="Estimated prompt token cap before truncating Codex context"
+                  >
+                    <input
+                      type="number"
+                      min="1000"
+                      max="1000000"
+                      step="1000"
+                      value={formState.CLAUDE_MEM_CODEX_MAX_TOKENS || '100000'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_CODEX_MAX_TOKENS', e.target.value)}
+                    />
+                  </FormField>
+                  <FormField
+                    label="Codex Timeout"
+                    tooltip="Per-attempt codex exec timeout in milliseconds"
+                  >
+                    <input
+                      type="number"
+                      min="10000"
+                      max="600000"
+                      step="10000"
+                      value={formState.CLAUDE_MEM_CODEX_TIMEOUT_MS || '120000'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_CODEX_TIMEOUT_MS', e.target.value)}
+                    />
+                  </FormField>
+                </>
               )}
 
               {formState.CLAUDE_MEM_PROVIDER === 'gemini' && (
                 <>
                   <FormField
-                    label="Gemini API Key"
-                    tooltip="Your Google AI Studio API key (or set GEMINI_API_KEY env var)"
+                    label={t('settings.geminiApiKey')}
+                    tooltip={t('settings.geminiApiKeyTip')}
                   >
                     <input
                       type="password"
                       value={formState.CLAUDE_MEM_GEMINI_API_KEY || ''}
                       onChange={(e) => updateSetting('CLAUDE_MEM_GEMINI_API_KEY', e.target.value)}
-                      placeholder="Enter Gemini API key..."
+                      placeholder={t('settings.geminiApiKeyPlaceholder')}
                     />
                   </FormField>
                   <FormField
-                    label="Gemini Model"
-                    tooltip="Gemini model used for generating observations"
+                    label={t('settings.geminiModel')}
+                    tooltip={t('settings.geminiModelTip')}
                   >
                     <select
                       value={formState.CLAUDE_MEM_GEMINI_MODEL || 'gemini-2.5-flash-lite'}
@@ -389,8 +472,8 @@ export function ContextSettingsModal({
                   <div className="toggle-group" style={{ marginTop: '8px' }}>
                     <ToggleSwitch
                       id="gemini-rate-limiting"
-                      label="Rate Limiting"
-                      description="Enable for free tier (10-30 RPM). Disable if you have billing set up (1000+ RPM)."
+                      label={t('settings.rateLimiting')}
+                      description={t('settings.rateLimitingDesc')}
                       checked={formState.CLAUDE_MEM_GEMINI_RATE_LIMITING_ENABLED === 'true'}
                       onChange={(checked) => updateSetting('CLAUDE_MEM_GEMINI_RATE_LIMITING_ENABLED', checked ? 'true' : 'false')}
                     />
@@ -398,22 +481,61 @@ export function ContextSettingsModal({
                 </>
               )}
 
+              {formState.CLAUDE_MEM_PROVIDER === 'agy-cli' && (
+                <>
+                  <FormField
+                    label="Agy CLI Model (Optional)"
+                    tooltip="Model passed to Antigravity CLI. Leave empty to use the current Antigravity default."
+                  >
+                    <input
+                      type="text"
+                      value={formState.CLAUDE_MEM_AGY_CLI_MODEL || ''}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_AGY_CLI_MODEL', e.target.value)}
+                      placeholder="Antigravity default"
+                    />
+                  </FormField>
+                  <FormField
+                    label="Agy CLI Path (Optional)"
+                    tooltip="Explicit path to the agy binary. Leave empty to auto-detect on PATH or ~/.local/bin/agy."
+                  >
+                    <input
+                      type="text"
+                      value={formState.CLAUDE_MEM_AGY_CLI_PATH || ''}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_AGY_CLI_PATH', e.target.value)}
+                      placeholder="auto-detect (which agy)"
+                    />
+                  </FormField>
+                  <FormField
+                    label="Request Timeout (ms)"
+                    tooltip="Per-turn timeout for Agy CLI subprocesses, in milliseconds."
+                  >
+                    <input
+                      type="number"
+                      min="1000"
+                      max="3600000"
+                      value={formState.CLAUDE_MEM_AGY_CLI_TIMEOUT_MS || '300000'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_AGY_CLI_TIMEOUT_MS', e.target.value)}
+                    />
+                  </FormField>
+                </>
+              )}
+
               {formState.CLAUDE_MEM_PROVIDER === 'openrouter' && (
                 <>
                   <FormField
-                    label="OpenRouter API Key"
-                    tooltip="Your OpenRouter API key from openrouter.ai (or set OPENROUTER_API_KEY env var)"
+                    label={t('settings.openRouterApiKey')}
+                    tooltip={t('settings.openRouterApiKeyTip')}
                   >
                     <input
                       type="password"
                       value={formState.CLAUDE_MEM_OPENROUTER_API_KEY || ''}
                       onChange={(e) => updateSetting('CLAUDE_MEM_OPENROUTER_API_KEY', e.target.value)}
-                      placeholder="Enter OpenRouter API key..."
+                      placeholder={t('settings.openRouterApiKeyPlaceholder')}
                     />
                   </FormField>
                   <FormField
-                    label="OpenRouter Model"
-                    tooltip="Model identifier from OpenRouter (e.g., anthropic/claude-3.5-sonnet, google/gemini-2.0-flash-thinking-exp)"
+                    label={t('settings.openRouterModel')}
+                    tooltip={t('settings.openRouterModelTip')}
                   >
                     <input
                       type="text"
@@ -423,8 +545,8 @@ export function ContextSettingsModal({
                     />
                   </FormField>
                   <FormField
-                    label="Site URL (Optional)"
-                    tooltip="Your site URL for OpenRouter analytics (optional)"
+                    label={t('settings.siteUrlOptional')}
+                    tooltip={t('settings.siteUrlOptionalTip')}
                   >
                     <input
                       type="text"
@@ -434,8 +556,8 @@ export function ContextSettingsModal({
                     />
                   </FormField>
                   <FormField
-                    label="App Name (Optional)"
-                    tooltip="Your app name for OpenRouter analytics (optional)"
+                    label={t('settings.appNameOptional')}
+                    tooltip={t('settings.appNameOptionalTip')}
                   >
                     <input
                       type="text"
@@ -444,12 +566,137 @@ export function ContextSettingsModal({
                       placeholder="claude-mem"
                     />
                   </FormField>
+                  <FormField
+                    label="Reasoning Effort (Optional)"
+                    tooltip="OpenRouter reasoning effort. Empty uses the provider or model default."
+                  >
+                    <select
+                      value={formState.CLAUDE_MEM_OPENROUTER_REASONING_EFFORT || ''}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_OPENROUTER_REASONING_EFFORT', e.target.value)}
+                    >
+                      <option value="">Default</option>
+                      <option value="none">none</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                    </select>
+                  </FormField>
+                  <FormField
+                    label="Extra Body JSON (Optional)"
+                    tooltip="Additional OpenAI-compatible request body fields. Core fields like model, messages, max_tokens, usage, and reasoning are blocked."
+                  >
+                    <textarea
+                      value={formState.CLAUDE_MEM_OPENROUTER_EXTRA_BODY || ''}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_OPENROUTER_EXTRA_BODY', e.target.value)}
+                      placeholder='{"thinking":{"type":"disabled"}}'
+                      rows={3}
+                    />
+                  </FormField>
+                </>
+              )}
+
+              {formState.CLAUDE_MEM_PROVIDER === 'kiro' && (
+                <>
+                  <FormField
+                    label="Kiro Model"
+                    tooltip="No API key needed — auth is your kiro-cli login session. Model ids use dot notation (claude-haiku-4.5, claude-sonnet-4, auto). The model is pinned into the claude-mem-observer agent, so changes take effect after re-running: npx claude-mem install --ide kiro-cli"
+                  >
+                    <input
+                      type="text"
+                      value={formState.CLAUDE_MEM_KIRO_MODEL || 'claude-haiku-4.5'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_KIRO_MODEL', e.target.value)}
+                      placeholder="claude-haiku-4.5"
+                    />
+                  </FormField>
+                  <FormField
+                    label="Kiro CLI Path (Optional)"
+                    tooltip="Absolute path to kiro-cli. Only needed when it is not on PATH or in a standard install location."
+                  >
+                    <input
+                      type="text"
+                      value={formState.CLAUDE_MEM_KIRO_CLI_PATH || ''}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_KIRO_CLI_PATH', e.target.value)}
+                      placeholder="/opt/homebrew/bin/kiro-cli"
+                    />
+                  </FormField>
+                </>
+              )}
+
+              {formState.CLAUDE_MEM_PROVIDER === 'deepseek' && (
+                <>
+                  <FormField
+                    label={t('settings.deepseekApiKey')}
+                    tooltip={t('settings.deepseekApiKeyTip')}
+                  >
+                    <input
+                      type="password"
+                      value={formState.CLAUDE_MEM_DEEPSEEK_API_KEY || ''}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_DEEPSEEK_API_KEY', e.target.value)}
+                      placeholder={t('settings.deepseekApiKeyPlaceholder')}
+                    />
+                  </FormField>
+                  <FormField
+                    label={t('settings.deepseekModel')}
+                    tooltip={t('settings.deepseekModelTip')}
+                  >
+                    <select
+                      value={formState.CLAUDE_MEM_DEEPSEEK_MODEL || 'deepseek-v4-flash'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_DEEPSEEK_MODEL', e.target.value)}
+                    >
+                      <option value="deepseek-v4-flash">{t('settings.deepseekFlash')}</option>
+                      <option value="deepseek-v4-pro">{t('settings.deepseekPro')}</option>
+                    </select>
+                  </FormField>
+                  <div style={{ padding: '8px 12px', marginTop: '8px', background: 'var(--color-bg-secondary)', borderRadius: '6px', fontSize: '12px', color: 'var(--color-text-secondary)' }}>
+                    {t('settings.deepseekNote')}
+                  </div>
+                </>
+              )}
+
+              {formState.CLAUDE_MEM_PROVIDER === 'gemini-cli' && (
+                <>
+                  <FormField
+                    label="Gemini CLI Model"
+                    tooltip="Model passed to the `gemini` CLI. Uses your gemini login (OAuth) — no API key required."
+                  >
+                    <select
+                      value={formState.CLAUDE_MEM_GEMINI_CLI_MODEL || 'auto'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_GEMINI_CLI_MODEL', e.target.value)}
+                    >
+                      <option value="auto">auto (auto-select model)</option>
+                      <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite (fastest)</option>
+                      <option value="gemini-2.5-flash">gemini-2.5-flash (balanced)</option>
+                      <option value="gemini-3-flash-preview">gemini-3-flash-preview (preview)</option>
+                    </select>
+                  </FormField>
+                  <FormField
+                    label="Gemini CLI Path (Optional)"
+                    tooltip="Explicit path to the gemini binary. Leave empty to auto-detect on PATH (which gemini)."
+                  >
+                    <input
+                      type="text"
+                      value={formState.CLAUDE_MEM_GEMINI_CLI_PATH || ''}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_GEMINI_CLI_PATH', e.target.value)}
+                      placeholder="auto-detect (which gemini)"
+                    />
+                  </FormField>
+                  <FormField
+                    label="Request Timeout (ms)"
+                    tooltip="Per-turn timeout for gemini CLI subprocesses, in milliseconds."
+                  >
+                    <input
+                      type="number"
+                      min="1000"
+                      value={formState.CLAUDE_MEM_GEMINI_CLI_TIMEOUT_MS || '120000'}
+                      onChange={(e) => updateSetting('CLAUDE_MEM_GEMINI_CLI_TIMEOUT_MS', e.target.value)}
+                    />
+                  </FormField>
                 </>
               )}
 
               <FormField
-                label="Worker Port"
-                tooltip="Port for the background worker service"
+                label={t('settings.workerPort')}
+                tooltip={t('settings.workerPortTip')}
               >
                 <input
                   type="number"
@@ -462,16 +709,38 @@ export function ContextSettingsModal({
 
               <div className="toggle-group" style={{ marginTop: '12px' }}>
                 <ToggleSwitch
+                  id="skip-subagent-observations"
+                  label="Skip subagent observations"
+                  description="Ignore observations produced by subagents"
+                  checked={formState.CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS === 'true'}
+                  onChange={() => toggleBoolean('CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS')}
+                />
+              </div>
+
+              <FormField
+                label="Skipped agent types"
+                tooltip="Comma-separated agent_type values to skip, for example workflow-subagent"
+              >
+                <input
+                  type="text"
+                  value={formState.CLAUDE_MEM_SKIP_AGENT_TYPES || ''}
+                  onChange={(e) => updateSetting('CLAUDE_MEM_SKIP_AGENT_TYPES', e.target.value)}
+                  placeholder="workflow-subagent"
+                />
+              </FormField>
+
+              <div className="toggle-group" style={{ marginTop: '12px' }}>
+                <ToggleSwitch
                   id="show-last-summary"
-                  label="Include last summary"
-                  description="Add previous session's summary to context"
+                  label={t('settings.includeLastSummary')}
+                  description={t('settings.includeLastSummaryDesc')}
                   checked={formState.CLAUDE_MEM_CONTEXT_SHOW_LAST_SUMMARY === 'true'}
                   onChange={() => toggleBoolean('CLAUDE_MEM_CONTEXT_SHOW_LAST_SUMMARY')}
                 />
                 <ToggleSwitch
                   id="show-last-message"
-                  label="Include last message"
-                  description="Add previous session's final message"
+                  label={t('settings.includeLastMessage')}
+                  description={t('settings.includeLastMessageDesc')}
                   checked={formState.CLAUDE_MEM_CONTEXT_SHOW_LAST_MESSAGE === 'true'}
                   onChange={() => toggleBoolean('CLAUDE_MEM_CONTEXT_SHOW_LAST_MESSAGE')}
                 />
@@ -490,7 +759,7 @@ export function ContextSettingsModal({
             onClick={handleSave}
             disabled={isSaving}
           >
-            {isSaving ? 'Saving...' : 'Save'}
+            {isSaving ? t('settings.saving') : t('settings.save')}
           </button>
         </div>
       </div>

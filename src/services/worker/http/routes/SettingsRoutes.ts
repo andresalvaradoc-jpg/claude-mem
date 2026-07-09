@@ -5,11 +5,16 @@ import path from 'path';
 import { readFileSync, existsSync, renameSync, mkdirSync } from 'fs';
 import { getPackageRoot, paths } from '../../../../shared/paths.js';
 import { logger } from '../../../../utils/logger.js';
+import { stripBom } from '../../../../utils/json-utils.js';
 import { SettingsManager } from '../../SettingsManager.js';
 import { ModeManager } from '../../../domain/ModeManager.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { validateBody } from '../middleware/validateBody.js';
-import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
+import { SettingsDefaultsManager, writeSettingsFileSecure } from '../../../../shared/SettingsDefaultsManager.js';
+import {
+  validateOpenRouterExtraBody,
+  validateOpenRouterReasoningEffort,
+} from '../../../../shared/openrouter-request-settings.js';
 import { clearPortCache } from '../../../../shared/worker-utils.js';
 import { snapshotDependencyHealth } from '../../../../shared/dependency-health.js';
 import { parseJsonWithBom, writeJsonFileAtomic } from '../../../../shared/atomic-json.js';
@@ -80,14 +85,30 @@ export class SettingsRoutes extends BaseRouteHandler {
       'CLAUDE_MEM_WORKER_PORT',
       'CLAUDE_MEM_WORKER_HOST',
       'CLAUDE_MEM_PROVIDER',
+      'CLAUDE_MEM_ALLOW_DISMISS',
+      'CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS',
+      'CLAUDE_MEM_SKIP_AGENT_TYPES',
       'CLAUDE_MEM_CLAUDE_AUTH_METHOD',
+      'CLAUDE_MEM_CLAUDE_MAX_TOKENS',
       'CLAUDE_MEM_GEMINI_API_KEY',
       'CLAUDE_MEM_GEMINI_MODEL',
       'CLAUDE_MEM_GEMINI_RATE_LIMITING_ENABLED',
+      'CLAUDE_MEM_GEMINI_MAX_CONTEXT_MESSAGES',
+      'CLAUDE_MEM_GEMINI_MAX_TOKENS',
+      'CLAUDE_MEM_AGY_CLI_MODEL',
+      'CLAUDE_MEM_AGY_CLI_PATH',
+      'CLAUDE_MEM_AGY_CLI_TIMEOUT_MS',
       'CLAUDE_MEM_OPENROUTER_API_KEY',
       'CLAUDE_MEM_OPENROUTER_MODEL',
+      'CLAUDE_MEM_OPENROUTER_BASE_URL',
       'CLAUDE_MEM_OPENROUTER_SITE_URL',
       'CLAUDE_MEM_OPENROUTER_APP_NAME',
+      'CLAUDE_MEM_OPENROUTER_REASONING_EFFORT',
+      'CLAUDE_MEM_OPENROUTER_EXTRA_BODY',
+      'CLAUDE_MEM_OPENROUTER_MAX_CONTEXT_MESSAGES',
+      'CLAUDE_MEM_OPENROUTER_MAX_TOKENS',
+      'CLAUDE_MEM_DEEPSEEK_API_KEY',
+      'CLAUDE_MEM_DEEPSEEK_MODEL',
       'CLAUDE_MEM_DATA_DIR',
       'CLAUDE_MEM_LOG_LEVEL',
       'CLAUDE_MEM_PYTHON_VERSION',
@@ -134,9 +155,16 @@ export class SettingsRoutes extends BaseRouteHandler {
 
   private validateSettings(settings: any): { valid: boolean; error?: string } {
     if (settings.CLAUDE_MEM_PROVIDER) {
-    const validProviders = ['claude', 'gemini', 'openrouter'];
+    const validProviders = ['claude', 'gemini', 'agy-cli', 'openrouter'];
     if (!validProviders.includes(settings.CLAUDE_MEM_PROVIDER)) {
-      return { valid: false, error: 'CLAUDE_MEM_PROVIDER must be "claude", "gemini", or "openrouter"' };
+      return { valid: false, error: 'CLAUDE_MEM_PROVIDER must be "claude", "gemini", "agy-cli", or "openrouter"' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_AGY_CLI_TIMEOUT_MS) {
+      const timeout = parseInt(settings.CLAUDE_MEM_AGY_CLI_TIMEOUT_MS, 10);
+      if (isNaN(timeout) || timeout < 1000 || timeout > 3_600_000) {
+        return { valid: false, error: 'CLAUDE_MEM_AGY_CLI_TIMEOUT_MS must be between 1000 and 3600000' };
       }
     }
 
@@ -144,6 +172,13 @@ export class SettingsRoutes extends BaseRouteHandler {
       const validClaudeAuthMethods = ['subscription', 'api-key', 'gateway', 'cli'];
       if (!validClaudeAuthMethods.includes(settings.CLAUDE_MEM_CLAUDE_AUTH_METHOD)) {
         return { valid: false, error: 'CLAUDE_MEM_CLAUDE_AUTH_METHOD must be "subscription", "api-key", "gateway", or "cli"' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_CLAUDE_MAX_TOKENS) {
+      const tokens = parseInt(settings.CLAUDE_MEM_CLAUDE_MAX_TOKENS, 10);
+      if (isNaN(tokens) || tokens < 1000 || tokens > 1000000) {
+        return { valid: false, error: 'CLAUDE_MEM_CLAUDE_MAX_TOKENS must be between 1000 and 1000000' };
       }
     }
 
@@ -195,14 +230,25 @@ export class SettingsRoutes extends BaseRouteHandler {
       'CLAUDE_MEM_CONTEXT_SHOW_WORK_TOKENS',
       'CLAUDE_MEM_CONTEXT_SHOW_SAVINGS_AMOUNT',
       'CLAUDE_MEM_CONTEXT_SHOW_SAVINGS_PERCENT',
+      'CLAUDE_MEM_ALLOW_DISMISS',
       'CLAUDE_MEM_CONTEXT_SHOW_LAST_SUMMARY',
       'CLAUDE_MEM_CONTEXT_SHOW_LAST_MESSAGE',
     ];
 
     for (const key of booleanSettings) {
-      if (settings[key] && !['true', 'false'].includes(settings[key])) {
+      if (settings[key] !== undefined && !['true', 'false'].includes(settings[key])) {
         return { valid: false, error: `${key} must be "true" or "false"` };
       }
+    }
+
+    if (settings.CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS !== undefined) {
+      if (!['true', 'false'].includes(settings.CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS)) {
+        return { valid: false, error: 'CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS must be "true" or "false"' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_SKIP_AGENT_TYPES !== undefined && typeof settings.CLAUDE_MEM_SKIP_AGENT_TYPES !== 'string') {
+      return { valid: false, error: 'CLAUDE_MEM_SKIP_AGENT_TYPES must be a comma-separated string' };
     }
 
     if (settings.CLAUDE_MEM_CONTEXT_FULL_COUNT) {
@@ -225,12 +271,89 @@ export class SettingsRoutes extends BaseRouteHandler {
       }
     }
 
+    if (settings.CLAUDE_MEM_OPENROUTER_MAX_CONTEXT_MESSAGES) {
+      const count = parseInt(settings.CLAUDE_MEM_OPENROUTER_MAX_CONTEXT_MESSAGES, 10);
+      if (isNaN(count) || count < 1 || count > 100) {
+        return { valid: false, error: 'CLAUDE_MEM_OPENROUTER_MAX_CONTEXT_MESSAGES must be between 1 and 100' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_OPENROUTER_MAX_TOKENS) {
+      const tokens = parseInt(settings.CLAUDE_MEM_OPENROUTER_MAX_TOKENS, 10);
+      if (isNaN(tokens) || tokens < 1000 || tokens > 1000000) {
+        return { valid: false, error: 'CLAUDE_MEM_OPENROUTER_MAX_TOKENS must be between 1000 and 1000000' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_CODEX_MAX_CONTEXT_MESSAGES) {
+      const count = parseInt(settings.CLAUDE_MEM_CODEX_MAX_CONTEXT_MESSAGES, 10);
+      if (isNaN(count) || count < 1 || count > 100) {
+        return { valid: false, error: 'CLAUDE_MEM_CODEX_MAX_CONTEXT_MESSAGES must be between 1 and 100' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_CODEX_MAX_TOKENS) {
+      const tokens = parseInt(settings.CLAUDE_MEM_CODEX_MAX_TOKENS, 10);
+      if (isNaN(tokens) || tokens < 1000 || tokens > 1000000) {
+        return { valid: false, error: 'CLAUDE_MEM_CODEX_MAX_TOKENS must be between 1000 and 1000000' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_CODEX_REASONING_EFFORT) {
+      const validEfforts = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+      if (!validEfforts.includes(String(settings.CLAUDE_MEM_CODEX_REASONING_EFFORT).toLowerCase())) {
+        return { valid: false, error: 'CLAUDE_MEM_CODEX_REASONING_EFFORT must be one of: minimal, low, medium, high, xhigh' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_CODEX_TIMEOUT_MS) {
+      const timeout = parseInt(settings.CLAUDE_MEM_CODEX_TIMEOUT_MS, 10);
+      if (isNaN(timeout) || timeout < 10000 || timeout > 600000) {
+        return { valid: false, error: 'CLAUDE_MEM_CODEX_TIMEOUT_MS must be between 10000 and 600000' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_OPENROUTER_BASE_URL) {
+      let parsedBaseUrl: URL;
+      try {
+        parsedBaseUrl = new URL(settings.CLAUDE_MEM_OPENROUTER_BASE_URL);
+      } catch (error) {
+        logger.debug('SETTINGS', 'Invalid URL format', { url: settings.CLAUDE_MEM_OPENROUTER_BASE_URL, error: error instanceof Error ? error.message : String(error) });
+        return { valid: false, error: 'CLAUDE_MEM_OPENROUTER_BASE_URL must be a valid URL' };
+      }
+      const isLocalhost = parsedBaseUrl.hostname === 'localhost' || parsedBaseUrl.hostname === '127.0.0.1' || parsedBaseUrl.hostname === '::1';
+      if (!isLocalhost && parsedBaseUrl.protocol !== 'https:') {
+        return { valid: false, error: 'CLAUDE_MEM_OPENROUTER_BASE_URL must use HTTPS for non-localhost hosts to protect your API key' };
+      }
+    }
+
+    const reasoningEffortError = validateOpenRouterReasoningEffort(settings.CLAUDE_MEM_OPENROUTER_REASONING_EFFORT);
+    if (reasoningEffortError) {
+      return { valid: false, error: reasoningEffortError };
+    }
+
+    const extraBodyError = validateOpenRouterExtraBody(settings.CLAUDE_MEM_OPENROUTER_EXTRA_BODY);
+    if (extraBodyError) {
+      return { valid: false, error: extraBodyError };
+    }
+
     if (settings.CLAUDE_MEM_OPENROUTER_SITE_URL) {
       try {
         new URL(settings.CLAUDE_MEM_OPENROUTER_SITE_URL);
       } catch (error) {
         logger.debug('SETTINGS', 'Invalid URL format', { url: settings.CLAUDE_MEM_OPENROUTER_SITE_URL, error: error instanceof Error ? error.message : String(error) });
         return { valid: false, error: 'CLAUDE_MEM_OPENROUTER_SITE_URL must be a valid URL' };
+      }
+    }
+
+    if (settings.CLAUDE_MEM_OPENROUTER_EXTRA_BODY) {
+      try {
+        const parsed = JSON.parse(settings.CLAUDE_MEM_OPENROUTER_EXTRA_BODY);
+        if (parsed && (typeof parsed !== 'object' || Array.isArray(parsed))) {
+          return { valid: false, error: 'CLAUDE_MEM_OPENROUTER_EXTRA_BODY must be a JSON object (e.g. {"thinking":{"type":"disabled"}})' };
+        }
+      } catch {
+        return { valid: false, error: 'CLAUDE_MEM_OPENROUTER_EXTRA_BODY is not valid JSON' };
       }
     }
 

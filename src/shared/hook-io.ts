@@ -107,12 +107,20 @@ export function emitDiagnostic(line: string): void {
 }
 
 /**
- * Emit the model-bound JSON payload to stdout. Calls adapter.formatOutput and
- * JSON.stringify exactly once. Throws if called twice in the same emitter
- * lifetime (guards against double-emit corrupting the stdout JSON stream).
+ * Emit the model-bound payload to stdout. Calls adapter.formatOutput exactly
+ * once. Throws if called twice in the same emitter lifetime (guards against
+ * double-emit corrupting the stdout stream).
  *
- * Uses console.log (not process.stdout.write) on purpose: the trailing newline
- * is what Claude Code's / Codex's hook parser expects.
+ * Two output modes, selected by what formatOutput returns:
+ * - object → JSON envelope (Claude Code, Codex, Gemini, Cursor). Uses
+ *   console.log (not process.stdout.write) on purpose: the trailing newline is
+ *   what those hosts' hook parsers expect.
+ * - string → raw text (Kiro CLI). Kiro injects hook stdout verbatim into model
+ *   context on agentSpawn/userPromptSubmit, so a JSON envelope would be
+ *   injected as garbage. An empty string means "no injection" and MUST produce
+ *   zero stdout bytes — on Kiro's `stop` event any stdout is parsed for a
+ *   `{"decision":"block"}` override, so silence is the only safe success
+ *   signal.
  */
 export function emitModelContext(adapter: PlatformAdapter, result: HookResult): void {
   if (moduleHasEmitted) {
@@ -120,6 +128,11 @@ export function emitModelContext(adapter: PlatformAdapter, result: HookResult): 
   }
   moduleHasEmitted = true;
   const output = adapter.formatOutput(result);
+  // Some platforms (e.g. Kimi) display anything written to stdout in the UI,
+  // so adapters may return undefined to emit nothing at all.
+  if (output === undefined) {
+    return;
+  }
   console.log(JSON.stringify(output));
 }
 
@@ -127,21 +140,29 @@ let moduleHasEmitted = false;
 
 export interface ExitOptions {
   skipExit?: boolean;
+  /** Veto exit 2 in emitBlockingError; irrelevant to exitGraceful (already exit 0). */
+  neverBlock?: boolean;
 }
 
 /**
- * BLOCKING_FEEDBACK: flush buffered stderr (so preceding diagnostics reach the
- * operator/model), write `msg` to real stderr, then exit 2 so the model
- * receives it per Claude Code's hook contract. `skipExit` is the test seam
- * that mirrors HookCommandOptions.skipExit.
+ * BLOCKING_FEEDBACK: flush buffered stderr, write `msg` to real stderr, then
+ * exit 2 so the model receives it per Claude Code's hook contract. `skipExit`
+ * is the test seam that mirrors HookCommandOptions.skipExit.
+ *
+ * `neverBlock` vetoes both the flush and the exit — #3161: exit 2 from a Stop
+ * hook means "don't stop", not "show the model an error", so blocking on a
+ * worker outage re-wakes the agent every time it tries to end the session, an
+ * endless loop while the worker stays down. Callers compute neverBlock from
+ * the active hook event so every call site inherits the rule without
+ * repeating the check.
  */
 export function emitBlockingError(msg: string, options: ExitOptions = {}): void {
   if (bufferedChunks && bufferedChunks.length > 0) {
-    bypassWrite(bufferedChunks.join(''));
+    if (!options.neverBlock) bypassWrite(bufferedChunks.join(''));
     bufferedChunks = [];
   }
   bypassWrite(msg.endsWith('\n') ? msg : `${msg}\n`);
-  if (!options.skipExit) {
+  if (!options.skipExit && !options.neverBlock) {
     process.exit(2);
   }
 }

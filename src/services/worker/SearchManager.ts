@@ -1,7 +1,6 @@
 
 import { SessionSearch } from '../sqlite/SessionSearch.js';
 import { SessionStore } from '../sqlite/SessionStore.js';
-import { ChromaSync } from '../sync/ChromaSync.js';
 import { FormattingService } from './FormattingService.js';
 import { TimelineService } from './TimelineService.js';
 import type { TimelineItem } from './TimelineService.js';
@@ -11,6 +10,7 @@ import { getProjectContext } from '../../utils/project-name.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
 import { formatDate, formatTime, formatDateTime, extractFirstFile, groupByDate, estimateTokens } from '../../shared/timeline-formatting.js';
 import { ModeManager } from '../domain/ModeManager.js';
+import type { VectorSync } from '../sync/VectorSync.js';
 
 import {
   SearchOrchestrator,
@@ -27,9 +27,13 @@ import { ChromaUnavailableError } from './search/errors.js';
  */
 export interface SearchTelemetryEnvelope {
   result_count?: number;
-  search_strategy?: 'chroma' | 'fts' | 'filter_only';
+  search_strategy?: 'chroma' | 'fts' | 'hybrid' | 'filter_only';
   chroma_available?: boolean;
-  fallback_reason?: 'none' | 'chroma_connection' | 'chroma_error' | 'chroma_not_initialized';
+  fallback_reason?: 'none' | 'chroma_connection' | 'chroma_error' | 'chroma_not_initialized' | 'chroma_zero_results';
+}
+
+interface SearchExecutionOptions {
+  semanticHydrationLimit?: number;
 }
 
 export class SearchManager {
@@ -38,7 +42,7 @@ export class SearchManager {
   constructor(
     private sessionSearch: SessionSearch,
     private sessionStore: SessionStore,
-    private chromaSync: ChromaSync | null,
+    private chromaSync: VectorSync | null,
     private formatter: FormattingService,
     private timelineService: TimelineService
   ) {
@@ -416,7 +420,7 @@ export class SearchManager {
           prompts = this.sessionSearch.searchUserPrompts(query, options);
         }
       } else {
-        logger.debug('SEARCH', 'ChromaDB found no matches (final result, no FTS5 fallback)', {});
+        logger.debug('SEARCH', 'ChromaDB found no matches; zero-result SQLite/FTS5 fallback may follow', {});
       }
     }
 
@@ -425,13 +429,25 @@ export class SearchManager {
 
   async search(args: any, telemetryOut?: SearchTelemetryEnvelope): Promise<any> {
     const normalized = this.normalizeParams(args);
-    const { query, type, obs_type, concepts, files, format, ...options } = normalized;
+    const { query, type, obs_type, concepts, files, format, semanticLimit: _ignoredPublicSemanticLimit, ...options } = normalized;
+    const requestedLimit = Math.max(
+      Number.parseInt(String(options.limit ?? SEARCH_CONSTANTS.DEFAULT_LIMIT), 10) || SEARCH_CONSTANTS.DEFAULT_LIMIT,
+      1
+    );
+    const semanticCandidateLimit = Math.min(
+      Math.max(requestedLimit, executionOptions.semanticHydrationLimit ?? SEARCH_CONSTANTS.CHROMA_BATCH_SIZE),
+      SEARCH_CONSTANTS.CHROMA_BATCH_SIZE
+    );
+    const semanticHydrationLimit = executionOptions.semanticHydrationLimit === undefined
+      ? requestedLimit
+      : semanticCandidateLimit;
     let observations: ObservationSearchResult[] = [];
     let sessions: SessionSummarySearchResult[] = [];
     let prompts: UserPromptSearchResult[] = [];
     let chromaFailed = false;
     let platformScopedChromaZeroFallback = false;
     let chromaFailureReason: { message: string; isConnectionError: boolean } | null = null;
+    let supplementStrategy: 'chroma' | 'hybrid' | 'sqlite' = 'chroma';
 
     const searchObservations = !type || type === 'observations';
     const searchSessions = !type || type === 'sessions';
@@ -487,6 +503,28 @@ export class SearchManager {
         const chromaOutcome = await this.performChromaSemanticSearch(query, whereFilter, options, { obs_type, concepts, files, searchObservations, searchSessions, searchPrompts });
         chromaSucceeded = true;
         ({ observations, sessions, prompts, platformScopedChromaZeroFallback } = chromaOutcome);
+
+        if (!platformScopedChromaZeroFallback) {
+          const supplemented = await this.orchestrator.supplementEmptyCategories(
+            {
+              ...options,
+              query,
+              searchType: (type as 'observations' | 'sessions' | 'prompts' | undefined) ?? 'all',
+              obsType: obs_type,
+              concepts,
+              files
+            },
+            {
+              results: { observations, sessions, prompts },
+              usedChroma: true,
+              strategy: 'chroma' as const
+            }
+          );
+          ({ observations, sessions, prompts } = supplemented.results);
+          supplementStrategy = supplemented.strategy === 'hybrid' || supplemented.strategy === 'sqlite'
+            ? supplemented.strategy
+            : 'chroma';
+        }
       } catch (chromaError) {
         const errorObject = chromaError instanceof Error ? chromaError : new Error(String(chromaError));
         chromaFailureReason = {
@@ -540,14 +578,20 @@ export class SearchManager {
         searchStrategy = 'filter_only';
         fallbackReason = 'none';
       } else if (this.chromaSync) {
-        // PATH 2: Chroma semantic search, degrading to FTS5 on error or
-        // platform-scoped zeroes caused by pre-platform Chroma metadata.
-        searchStrategy = chromaFailed || platformScopedChromaZeroFallback ? 'fts' : 'chroma';
+        // PATH 2: Chroma semantic search, degrading to FTS5 on error or on
+        // zero-result Chroma matches (platform-scoped zeroes, full zero
+        // matches, or per-category SQLite supplement).
         if (chromaFailed) {
+          searchStrategy = 'fts';
           fallbackReason = chromaFailureReason?.isConnectionError ? 'chroma_connection' : 'chroma_error';
-        } else if (platformScopedChromaZeroFallback) {
-          fallbackReason = 'chroma_error';
+        } else if (platformScopedChromaZeroFallback || supplementStrategy === 'sqlite') {
+          searchStrategy = 'fts';
+          fallbackReason = 'chroma_zero_results';
+        } else if (supplementStrategy === 'hybrid') {
+          searchStrategy = 'hybrid';
+          fallbackReason = 'chroma_zero_results';
         } else {
+          searchStrategy = 'chroma';
           fallbackReason = 'none';
         }
       } else {
@@ -562,8 +606,11 @@ export class SearchManager {
     }
 
     if (format === 'json') {
+      const jsonObservations = executionOptions.semanticHydrationLimit
+        ? observations
+        : observations.slice(0, requestedLimit);
       return {
-        observations,
+        observations: jsonObservations,
         sessions,
         prompts,
         totalResults,
@@ -909,11 +956,8 @@ export class SearchManager {
   }
 
   async getRecentContext(args: any): Promise<any> {
-    const normalized = this.normalizeParams(args);
-    const project = normalized.project || getProjectContext(process.cwd()).primary;
-    const parsedLimit = parseInt(String(normalized.limit ?? '3'), 10);
-    const limit = parsedLimit > 0 ? parsedLimit : 3;
-    const { platformSource } = normalized;
+    const project = args.project || path.basename(process.cwd());
+    const limit = args.limit || 3;
 
     const sessions = this.sessionStore.getRecentSessionsWithStatus(project, limit, platformSource);
 

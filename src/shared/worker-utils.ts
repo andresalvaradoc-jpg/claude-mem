@@ -1,15 +1,16 @@
 import path from "path";
-import { readFileSync, existsSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync } from "fs";
+import { readFileSync, existsSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from "fs";
+import { execSync } from "child_process";
 import { spawnHidden } from "./spawn.js";
 import { logger } from "../utils/logger.js";
 import { HOOK_TIMEOUTS, getTimeout } from "./hook-constants.js";
-import { SettingsDefaultsManager, type SettingsDefaults } from "./SettingsDefaultsManager.js";
+import { SettingsDefaultsManager } from "./SettingsDefaultsManager.js";
 import { MARKETPLACE_ROOT, DATA_DIR } from "./paths.js";
 import { loadFromFileOnce } from "./hook-settings.js";
 import { validateWorkerPidFile } from "../supervisor/index.js";
-import { emitBlockingError } from "./hook-io.js";
+import { emitBlockingError, type ExitOptions } from "./hook-io.js";
 import { captureCliEvent } from "../services/telemetry/cli-telemetry.js";
-import { checkVersionMatch } from "../services/infrastructure/index.js";
+import { checkVersionMatch } from "../services/infrastructure/HealthMonitor.js";
 // Imported from ProcessManager.js directly (not the infrastructure barrel):
 // tests mock the barrel module wholesale, and the resolver must stay real.
 // ProcessManager imports nothing from worker-utils, so no cycle.
@@ -256,7 +257,7 @@ export function resolveWorkerScriptPath(): string | null {
     path.join(process.cwd(), 'plugin', 'scripts', 'worker-service.cjs'),
   ];
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+    if (candidate && existsSync(candidate)) return candidate;
   }
   return null;
 }
@@ -377,7 +378,12 @@ async function isWorkerPortAlive(): Promise<boolean> {
   return false;
 }
 
-export async function ensureWorkerRunning(): Promise<boolean> {
+export interface EnsureWorkerRunningOptions {
+  allowLazySpawn?: boolean;
+}
+
+export async function ensureWorkerRunning(options: EnsureWorkerRunningOptions = {}): Promise<boolean> {
+  const allowLazySpawn = options.allowLazySpawn !== false;
   // Installed-plugin version captured when the alive branch runs, so every
   // post-readiness path below can run the one-shot amplifier check
   // (warnIfVersionStillMismatched). Stays null when no worker was alive
@@ -449,6 +455,11 @@ export async function ensureWorkerRunning(): Promise<boolean> {
       });
     }
     // Fall through to (re)spawn + readiness wait below.
+  }
+
+  if (!allowLazySpawn) {
+    logger.info('SYSTEM', 'Worker not already healthy; skipping lazy-spawn for best-effort hook call');
+    return false;
   }
 
   const runtimePath = resolveWorkerRuntimePath();
@@ -529,10 +540,16 @@ export async function ensureWorkerRunning(): Promise<boolean> {
 
 let aliveCache: boolean | null = null;
 
-export async function ensureWorkerAliveOnce(): Promise<boolean> {
-  if (aliveCache !== null) return aliveCache;
-  aliveCache = await ensureWorkerRunning();
-  return aliveCache;
+export async function ensureWorkerAliveOnce(options: EnsureWorkerRunningOptions = {}): Promise<boolean> {
+  if (aliveCache === true) return true;
+  if (aliveCache === false && options.allowLazySpawn !== false) return false;
+
+  // Best-effort SessionStart calls still re-check liveness after a cached full-spawn miss.
+  const alive = await ensureWorkerRunning(options);
+  if (alive || options.allowLazySpawn !== false) {
+    aliveCache = alive;
+  }
+  return alive;
 }
 
 interface HookFailureState {
@@ -540,7 +557,20 @@ interface HookFailureState {
   lastFailureAt: number;
 }
 
-const FAIL_LOUD_DEFAULT_THRESHOLD = 3;
+// #2996: Platform-specific fail-loud threshold
+// This constant is the FALLBACK when settings.json has no explicit value.
+// SettingsDefaultsManager keeps the default at '3' for backward compatibility
+// (so existing settings.json files aren't affected), but on Windows we want
+// a higher threshold (10) to handle zombie worker recovery.
+// Windows (all versions: 10, 11, and future): TCP port conflicts are common due to
+// zombie worker processes that hold ports after crashes. Multi-window Claude Code
+// sessions frequently trigger this. A higher threshold (10) gives the worker ~30-60s
+// to self-heal before blocking prompts.
+// Linux/macOS: Port conflicts are rare (SO_REUSEADDR behavior is more permissive,
+// process cleanup is cleaner). The original threshold (3) provides faster failure
+// detection for genuine worker issues.
+// Note: process.platform === 'win32' matches Windows 10, 11, and all future versions.
+const FAIL_LOUD_DEFAULT_THRESHOLD = process.platform === 'win32' ? 10 : 3;
 
 function getStateDir(): string {
   return path.join(DATA_DIR, 'state');
@@ -550,16 +580,8 @@ function getHookFailuresPath(): string {
   return path.join(getStateDir(), 'hook-failures.json');
 }
 
-function parseHookFailureState(raw: string): HookFailureState {
-  const parsed = JSON.parse(raw) as Partial<HookFailureState>;
-  return {
-    consecutiveFailures: typeof parsed.consecutiveFailures === 'number' && Number.isFinite(parsed.consecutiveFailures)
-      ? Math.max(0, Math.floor(parsed.consecutiveFailures))
-      : 0,
-    lastFailureAt: typeof parsed.lastFailureAt === 'number' && Number.isFinite(parsed.lastFailureAt)
-      ? parsed.lastFailureAt
-      : 0,
-  };
+function getHooksDisabledPath(): string {
+  return path.join(getStateDir(), 'hooks-disabled-until.json');
 }
 
 function readHookFailureState(): HookFailureState {
@@ -592,14 +614,40 @@ function writeHookFailureStateAtomic(state: HookFailureState): void {
 }
 
 function getFailLoudThreshold(): number {
+  // #2996: distinguish user-explicit threshold from SettingsDefaultsManager defaults.
+  // 1. Check environment variable first (highest priority).
+  const envRaw = process.env.CLAUDE_MEM_HOOK_FAIL_LOUD_THRESHOLD;
+  if (envRaw !== undefined) {
+    const envParsed = parseInt(envRaw, 10);
+    if (Number.isFinite(envParsed) && envParsed >= 1) return envParsed;
+  }
+
+  // 2. Read the raw settings file to check if user explicitly set the key.
+  // 'auto' is the sentinel default written by SettingsDefaultsManager.
+  // Any other value (including legacy "3" from older defaults) is treated
+  // as user-explicit and used directly.
   try {
-    const settings = loadFromFileOnce();
-    const raw = settings.CLAUDE_MEM_HOOK_FAIL_LOUD_THRESHOLD;
-    const parsed = parseInt(raw, 10);
-    if (Number.isFinite(parsed) && parsed >= 1) return parsed;
+    if (existsSync(USER_SETTINGS_PATH)) {
+      const raw = readFileSync(USER_SETTINGS_PATH, 'utf-8');
+      const settings = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      const flatSettings = settings.env && typeof settings.env === 'object'
+        ? { ...settings.env, ...settings }
+        : settings;
+      if ('CLAUDE_MEM_HOOK_FAIL_LOUD_THRESHOLD' in flatSettings) {
+        const rawValue = String(flatSettings.CLAUDE_MEM_HOOK_FAIL_LOUD_THRESHOLD);
+        // 'auto' is the sentinel default — fall through to platform fallback.
+        // Any other value (including '3') is treated as user-explicit.
+        if (rawValue !== 'auto') {
+          const parsed = parseInt(rawValue, 10);
+          if (Number.isFinite(parsed) && parsed >= 1) return parsed;
+        }
+      }
+    }
   } catch {
     // settings unreadable — fall through to default
   }
+
+  // 3. No explicit value found; use platform-specific fallback.
   return FAIL_LOUD_DEFAULT_THRESHOLD;
 }
 
@@ -631,7 +679,10 @@ export function getActiveHookType(): TelemetryHookType | null {
   return activeHookType;
 }
 
-export async function recordWorkerUnreachable(): Promise<number> {
+export async function recordWorkerUnreachable(options: ExitOptions = {}): Promise<number> {
+  // Snapshot before the awaited telemetry POST so the exemption can't read a
+  // hook type mutated by a concurrent invocation.
+  const hookType = activeHookType;
   const state = readHookFailureState();
   const next: HookFailureState = {
     consecutiveFailures: state.consecutiveFailures + 1,
@@ -641,29 +692,26 @@ export async function recordWorkerUnreachable(): Promise<number> {
 
   const threshold = getFailLoudThreshold();
   if (next.consecutiveFailures >= threshold) {
-    // hook_failed distress signal. Gated to the failure that JUST reached the
-    // threshold (`===`, not `>=`): the stderr warning below repeats on every
-    // failure past the threshold, but telemetry emits once per failure streak
-    // to bound volume. MUST be awaited BEFORE emitBlockingError — it calls
-    // process.exit(2) immediately, which would kill a fire-and-forget POST
-    // mid-flight. captureCliEvent never throws and is hard-capped at 2s, so
-    // this cannot hang the fail-loud path. Closed-enum/count props only —
-    // never error text. Transport is the direct CLI POST, never the worker
-    // API (the defining failure here IS "worker unreachable").
+    // DIAGNOSTIC only — never block the harness for an optional background service.
+    // Callers surface user-facing banners via consumeWorkerOutageHint + withUserHint.
     if (next.consecutiveFailures === threshold) {
       await captureCliEvent('hook_failed', {
-        ...(activeHookType !== null ? { hook_type: activeHookType } : {}),
+        ...(hookType !== null ? { hook_type: hookType } : {}),
         error_mode: 'worker_unavailable',
         consecutive_failures: next.consecutiveFailures,
         threshold_tripped: true,
       });
     }
     // #2292 fix: BLOCKING_FEEDBACK. emitBlockingError flushes the Phase 2
-    // stderr buffer (so preceding logger.warn lines also surface) and writes
-    // via the bypass channel + exits 2. Previously this raw process.stderr.write
-    // was swallowed by hookCommand's blanket no-op, so the user/model never saw it.
+    // stderr buffer (so preceding buffered third-party stderr noise also
+    // surfaces) and writes via the bypass channel + exits 2. Previously this
+    // raw process.stderr.write was swallowed by hookCommand's blanket no-op,
+    // so the user/model never saw it. #3161: neverBlock vetoes the exit-2 step
+    // for the summarize/Stop handler (see emitBlockingError) — the message and
+    // counter/telemetry above are unaffected, only the exit code changes.
     emitBlockingError(
-      `claude-mem worker unreachable for ${next.consecutiveFailures} consecutive hooks.`
+      `claude-mem worker unreachable for ${next.consecutiveFailures} consecutive hooks.`,
+      { ...options, neverBlock: hookType === 'summarize' },
     );
   }
   return next.consecutiveFailures;
@@ -673,13 +721,179 @@ function resetWorkerFailureCounter(): void {
   const state = readHookFailureState();
   if (state.consecutiveFailures === 0) return;
   writeHookFailureStateAtomic({ consecutiveFailures: 0, lastFailureAt: 0 });
+  try {
+    const sentinelPath = getHooksDisabledPath();
+    if (existsSync(sentinelPath)) unlinkSync(sentinelPath);
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+function writeHooksDisabledSentinel(): void {
+  const stateDir = getStateDir();
+  const dest = getHooksDisabledPath();
+  const tmp = `${dest}.tmp`;
+  try {
+    if (!existsSync(stateDir)) {
+      mkdirSync(stateDir, { recursive: true });
+    }
+    const payload = { disabledAt: Date.now() };
+    writeFileSync(tmp, JSON.stringify(payload), 'utf-8');
+    renameSync(tmp, dest);
+  } catch (error: unknown) {
+    logger.debug('SYSTEM', 'Failed to write hooks-disabled sentinel', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function areHooksDisabledForSession(): boolean {
+  try {
+    const raw = readFileSync(getHooksDisabledPath(), 'utf-8');
+    const parsed = JSON.parse(raw) as { disabledAt?: number };
+    if (typeof parsed.disabledAt !== 'number') return false;
+    const DISABLED_TTL_MS = 30 * 60 * 1000;
+    return Date.now() - parsed.disabledAt < DISABLED_TTL_MS;
+  } catch {
+    return false;
+  }
+}
+
+interface OutageWarningState {
+  lastWarnedAt: number;
+  lastSessionId?: string;
+}
+
+function getOutageWarningPath(): string {
+  return path.join(getStateDir(), 'last-outage-warning.json');
+}
+
+function readOutageWarningState(): OutageWarningState {
+  try {
+    const parsed = JSON.parse(readFileSync(getOutageWarningPath(), 'utf-8')) as Partial<OutageWarningState>;
+    return {
+      lastWarnedAt: typeof parsed.lastWarnedAt === 'number' ? parsed.lastWarnedAt : 0,
+      lastSessionId: typeof parsed.lastSessionId === 'string' ? parsed.lastSessionId : undefined,
+    };
+  } catch {
+    return { lastWarnedAt: 0 };
+  }
+}
+
+function writeOutageWarningStateAtomic(state: OutageWarningState): void {
+  const stateDir = getStateDir();
+  const dest = getOutageWarningPath();
+  const tmp = `${dest}.tmp`;
+  try {
+    if (!existsSync(stateDir)) {
+      mkdirSync(stateDir, { recursive: true });
+    }
+    writeFileSync(tmp, JSON.stringify(state), 'utf-8');
+    renameSync(tmp, dest);
+  } catch {
+    // Best effort only; a failed write can at worst show the banner again.
+  }
+}
+
+const OUTAGE_BANNER_THROTTLE_MS = 30 * 60 * 1000;
+const WORKER_OFFLINE_BANNER =
+  'claude-mem: background worker offline — memory features (search, observations, context) unavailable this session.';
+
+export function consumeWorkerOutageHint(sessionId?: string, bypassThrottle = false): string | null {
+  const failures = readHookFailureState();
+  if (failures.consecutiveFailures === 0) return null;
+
+  const warned = readOutageWarningState();
+  const now = Date.now();
+  const sameSession = sessionId !== undefined && warned.lastSessionId === sessionId;
+  const withinThrottle = (now - warned.lastWarnedAt) < OUTAGE_BANNER_THROTTLE_MS;
+  if (!bypassThrottle && sameSession && withinThrottle) return null;
+
+  writeOutageWarningStateAtomic({ lastWarnedAt: now, lastSessionId: sessionId });
+  return WORKER_OFFLINE_BANNER;
+}
+
+interface OutageWarningState {
+  lastWarnedAt: number;
+  lastSessionId?: string;
+}
+
+function getOutageWarningPath(): string {
+  return path.join(getStateDir(), 'last-outage-warning.json');
+}
+
+function readOutageWarningState(): OutageWarningState {
+  try {
+    const raw = readFileSync(getOutageWarningPath(), 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<OutageWarningState>;
+    return {
+      lastWarnedAt: typeof parsed.lastWarnedAt === 'number' ? parsed.lastWarnedAt : 0,
+      lastSessionId: typeof parsed.lastSessionId === 'string' ? parsed.lastSessionId : undefined,
+    };
+  } catch {
+    return { lastWarnedAt: 0 };
+  }
+}
+
+function writeOutageWarningStateAtomic(state: OutageWarningState): void {
+  const dest = getOutageWarningPath();
+  const tmp = `${dest}.tmp`;
+  const stateDir = getStateDir();
+  try {
+    if (!existsSync(stateDir)) {
+      mkdirSync(stateDir, { recursive: true });
+    }
+    writeFileSync(tmp, JSON.stringify(state), 'utf-8');
+    renameSync(tmp, dest);
+  } catch {
+    // non-fatal — worst case we emit a duplicate banner
+  }
+}
+
+const OUTAGE_BANNER_THROTTLE_MS = 30 * 60 * 1000;
+const WORKER_OFFLINE_BANNER =
+  'claude-mem: background worker offline — memory features (search, observations, context) unavailable this session.';
+
+/**
+ * Returns the user-facing offline banner string when the worker is unreachable
+ * and the throttle window has elapsed (or it's a new session). Returns null if
+ * the banner was already shown recently.
+ *
+ * Pass `bypassThrottle: true` for session-start hooks where the banner should
+ * always appear if the worker is down.
+ */
+export function consumeWorkerOutageHint(
+  sessionId?: string,
+  bypassThrottle = false,
+): string | null {
+  const failures = readHookFailureState();
+  if (failures.consecutiveFailures === 0) return null;
+
+  const warned = readOutageWarningState();
+  const now = Date.now();
+  const sameSession = sessionId && warned.lastSessionId === sessionId;
+  const withinThrottle = (now - warned.lastWarnedAt) < OUTAGE_BANNER_THROTTLE_MS;
+
+  if (!bypassThrottle && sameSession && withinThrottle) return null;
+
+  writeOutageWarningStateAtomic({ lastWarnedAt: now, lastSessionId: sessionId });
+  return WORKER_OFFLINE_BANNER;
 }
 
 const WORKER_FALLBACK_BRAND: unique symbol = Symbol.for('claude-mem/worker-fallback');
 
-export type WorkerFallback =
-  | { continue: true; [WORKER_FALLBACK_BRAND]: true }
-  | { continue: true; reason: string; [WORKER_FALLBACK_BRAND]: true };
+export type WorkerFallback = {
+  continue: true;
+  reason?: string;
+  /**
+   * Present when the fail-loud streak is at/past threshold. The summarize/Stop
+   * handler surfaces it as a USER_HINT (HookResult.systemMessage) — its exit
+   * code can never carry the fail-loud signal (#3161 neverBlock), and exit-0
+   * stderr is verbose-only, so this is the only user-visible channel left.
+   */
+  consecutiveFailures?: number;
+  [WORKER_FALLBACK_BRAND]: true;
+};
 
 export type WorkerCallResult<T> = T | WorkerFallback;
 
@@ -691,6 +905,23 @@ export function isWorkerFallback<T>(result: WorkerCallResult<T>): result is Work
 
 export interface WorkerFallbackOptions {
   timeoutMs?: number;
+  allowLazySpawn?: boolean;
+}
+
+/**
+ * Record the unreachable failure and build the branded fallback for it,
+ * tagging `consecutiveFailures` once the fail-loud streak is at/past
+ * threshold (repeats every failure past it, matching the stderr warning).
+ * Exported for the isolated-state verification harness; production callers
+ * are the two unreachable branches in executeWithWorkerFallback.
+ */
+export async function buildWorkerUnreachableFallback(reason: string): Promise<WorkerFallback> {
+  const failures = await recordWorkerUnreachable();
+  const fallback: WorkerFallback = { continue: true, reason, [WORKER_FALLBACK_BRAND]: true };
+  if (failures >= getFailLoudThreshold()) {
+    fallback.consecutiveFailures = failures;
+  }
+  return fallback;
 }
 
 export async function executeWithWorkerFallback<T = unknown>(
@@ -699,10 +930,13 @@ export async function executeWithWorkerFallback<T = unknown>(
   body?: unknown,
   options: WorkerFallbackOptions = {},
 ): Promise<WorkerCallResult<T>> {
-  const alive = await ensureWorkerAliveOnce();
+  const alive = await ensureWorkerAliveOnce({ allowLazySpawn: options.allowLazySpawn });
   if (!alive) {
-    await recordWorkerUnreachable();
-    return { continue: true, reason: 'worker_unreachable', [WORKER_FALLBACK_BRAND]: true };
+    return buildWorkerUnreachableFallback('worker_unreachable');
+  }
+
+  if (hooksDisabledForSession) {
+    resetWorkerFailureCounter();
   }
 
   const init: { method: string; headers?: Record<string, string>; body?: string; timeoutMs?: number } = { method };
@@ -717,8 +951,10 @@ export async function executeWithWorkerFallback<T = unknown>(
   const response = await workerHttpRequest(url, init);
   if (!response.ok) {
     const text = await response.text().catch(() => '');
-    resetWorkerFailureCounter();
     if (response.status === 429 || response.status >= 500) {
+      // Degraded worker (5xx/429) is treated as unreachable — it should surface
+      // the offline banner just like a connection failure, not silently pass.
+      recordWorkerUnreachable();
       logger.warn('SYSTEM', `Worker API ${method} ${url} returned ${response.status}; skipping hook API call`, {
         body: text.substring(0, 200),
       });
@@ -728,14 +964,28 @@ export async function executeWithWorkerFallback<T = unknown>(
         [WORKER_FALLBACK_BRAND]: true,
       };
     }
+    resetWorkerFailureCounter();
 
     let parsed: unknown = text;
     try { parsed = JSON.parse(text); } catch { /* keep raw text */ }
     return parsed as T;
   }
 
+  // #3161: a worker dying mid-body rejects text() with an ECONNRESET whose
+  // message matches no transport pattern in isWorkerUnavailableError, so an
+  // unguarded throw would escape into hookCommand's catch-all (exit 2 on Stop).
+  // Treat it as the unreachable case it is — record the failure and return the
+  // branded fallback — rather than swallowing it into a false empty-body
+  // "success" (which would also wrongly reset the streak below).
+  let text: string;
+  try {
+    text = await response.text();
+  } catch {
+    return buildWorkerUnreachableFallback('worker_body_read_failed');
+  }
+
+  // Body read succeeded → the worker is genuinely reachable; now safe to reset.
   resetWorkerFailureCounter();
-  const text = await response.text();
   if (text.length === 0) return undefined as unknown as T;
   try {
     return JSON.parse(text) as T;

@@ -1,9 +1,19 @@
 import React, { useState } from 'react';
-import { Observation } from '../types';
+import { Observation, FeedItemType } from '../types';
 import { formatDate } from '../utils/formatters';
+import { DeleteButton } from './DeleteButton';
+
+const PLATFORM_LABELS: Record<string, string> = {
+  'claude': 'Claude Code',
+  'opencode': 'OpenCode',
+  'gemini-cli': 'Gemini CLI',
+  'codex': 'Codex',
+  'cursor': 'Cursor',
+};
 
 interface ObservationCardProps {
   observation: Observation;
+  onDelete: (itemType: FeedItemType, id: number) => void;
 }
 
 function stripProjectRoot(filePath: string): string {
@@ -25,10 +35,11 @@ function stripProjectRoot(filePath: string): string {
   return parts.length > 3 ? parts.slice(-3).join('/') : filePath;
 }
 
-export function ObservationCard({ observation }: ObservationCardProps) {
+export function ObservationCard({ observation, onDelete }: ObservationCardProps) {
   const [showFacts, setShowFacts] = useState(false);
   const [showNarrative, setShowNarrative] = useState(false);
   const date = formatDate(observation.created_at_epoch);
+  const { t } = useI18n();
 
   const facts = observation.facts ? JSON.parse(observation.facts) : [];
   const concepts = observation.concepts ? JSON.parse(observation.concepts) : [];
@@ -46,7 +57,7 @@ export function ObservationCard({ observation }: ObservationCardProps) {
             {observation.type}
           </span>
           <span className={`card-source source-${observation.platform_source || 'claude'}`}>
-            {observation.platform_source || 'claude'}
+            {PLATFORM_LABELS[observation.platform_source] || observation.platform_source || 'claude'}
           </span>
           <span className="card-project">{observation.project}</span>
           {observation.merged_into_project && (
@@ -68,7 +79,7 @@ export function ObservationCard({ observation }: ObservationCardProps) {
                 <polyline points="9 11 12 14 22 4"></polyline>
                 <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
               </svg>
-              <span>facts</span>
+              <span>{t('obs.facts')}</span>
             </button>
           )}
           {observation.narrative && (
@@ -85,14 +96,15 @@ export function ObservationCard({ observation }: ObservationCardProps) {
                 <line x1="16" y1="13" x2="8" y2="13"></line>
                 <line x1="16" y1="17" x2="8" y2="17"></line>
               </svg>
-              <span>narrative</span>
+              <span>{t('obs.narrative')}</span>
             </button>
           )}
+          <DeleteButton itemType="observation" id={observation.id} onDelete={onDelete} />
         </div>
       </div>
 
       {/* Title */}
-      <div className="card-title">{observation.title || 'Untitled'}</div>
+      <div className="card-title">{observation.title || t('card.untitled')}</div>
 
       {/* Content based on toggle state */}
       <div className="view-mode-content">
@@ -132,12 +144,12 @@ export function ObservationCard({ observation }: ObservationCardProps) {
             ))}
             {filesRead.length > 0 && (
               <span className="meta-files">
-                <span className="file-label">read:</span> {filesRead.join(', ')}
+                <span className="file-label">{t('obs.fileRead')}</span> {filesRead.join(', ')}
               </span>
             )}
             {filesModified.length > 0 && (
               <span className="meta-files">
-                <span className="file-label">modified:</span> {filesModified.join(', ')}
+                <span className="file-label">{t('obs.fileModified')}</span> {filesModified.join(', ')}
               </span>
             )}
           </div>

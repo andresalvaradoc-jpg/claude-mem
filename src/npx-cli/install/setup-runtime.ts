@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'fs';
-import { exec, execSync, spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
+import * as childProcess from 'child_process';
 import { createRequire } from 'module';
-import { join } from 'path';
+import { isAbsolute, join } from 'path';
 import { homedir } from 'os';
 import { ErrorSeverity } from './error-taxonomy.js';
 import { installerError, type InstallSummary } from './error-reporter.js';
@@ -61,6 +61,29 @@ const UV_COMMON_PATHS = IS_WINDOWS
   ? [join(homedir(), '.local', 'bin', 'uv.exe'), join(homedir(), '.cargo', 'bin', 'uv.exe')]
   : [join(homedir(), '.local', 'bin', 'uv'), join(homedir(), '.cargo', 'bin', 'uv'), '/usr/local/bin/uv', '/opt/homebrew/bin/uv'];
 
+function isBareCommand(command: string): boolean {
+  return !/[\\/]/.test(command) && !/^[A-Za-z]:/.test(command);
+}
+
+function resolveCommand(command: string, args: string[]): { command: string; args: string[] } {
+  if (IS_WINDOWS && isBareCommand(command)) {
+    return {
+      command: process.env.ComSpec ?? 'cmd.exe',
+      args: ['/d', '/c', command, ...args],
+    };
+  }
+  return { command, args };
+}
+
+function probeVersionCommand(command: string): SpawnSyncReturns<string> {
+  const resolved = resolveCommand(command, ['--version']);
+  return spawnSync(resolved.command, resolved.args, {
+    encoding: 'utf-8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+}
+
 interface MarkerSchema {
   version: string;
   bun?: string;
@@ -72,7 +95,7 @@ const LEGACY_VERSION_MARKER_RE =
   /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 function markerPath(targetDir: string): string {
-  return join(targetDir, '.install-version');
+  return join(resolveInstallTargetDir(targetDir), '.install-version');
 }
 
 function spawnVersionProbe(command: string, args: string[]) {
@@ -87,10 +110,14 @@ function spawnVersionProbe(command: string, args: string[]) {
 function getToolPath(command: string, commonPaths: string[]): string | null {
   const pathCommand = IS_WINDOWS ? lookupWindowsCommand(command) : command;
   try {
-    if (pathCommand) {
-      const result = spawnVersionProbe(pathCommand, ['--version']);
-      if (result.status === 0) return pathCommand;
-    }
+    const [bunExe, bunVersionArgs] = IS_WINDOWS
+      ? (['cmd.exe', ['/d', '/c', 'bun', '--version']] as const)
+      : (['bun', ['--version']] as const);
+    const result = spawnSync(bunExe, bunVersionArgs, {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    if (result.status === 0) return 'bun';
   } catch {
     // Not in PATH
   }
@@ -111,7 +138,16 @@ export function getBunVersion(): string | null {
   if (!bunPath) return null;
 
   try {
-    const result = spawnVersionProbe(bunPath, ['--version']);
+    // Absolute paths bypass cmd.exe to avoid metacharacter splitting
+    // (e.g. & in C:\Users\A&B\.bun\bin\bun.exe). Short name 'bun' still
+    // needs cmd.exe /d /c for PATH resolution without shell:true (DEP0190).
+    const [bvExe, bvArgs] = IS_WINDOWS && !isAbsolute(bunPath)
+      ? (['cmd.exe', ['/d', '/c', bunPath, '--version']] as const)
+      : ([bunPath, ['--version']] as const);
+    const result = spawnSync(bvExe, bvArgs, {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     return result.status === 0 ? result.stdout.trim() : null;
   } catch (error) {
     const err = error instanceof Error ? error : new Error(String(error));
@@ -121,7 +157,20 @@ export function getBunVersion(): string | null {
 }
 
 function getUvPath(): string | null {
-  return getToolPath('uv', UV_COMMON_PATHS);
+  try {
+    const [uvExe, uvVersionArgs] = IS_WINDOWS
+      ? (['cmd.exe', ['/d', '/c', 'uv', '--version']] as const)
+      : (['uv', ['--version']] as const);
+    const result = spawnSync(uvExe, uvVersionArgs, {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    if (result.status === 0) return 'uv';
+  } catch {
+    // Not in PATH
+  }
+
+  return UV_COMMON_PATHS.find(existsSync) || null;
 }
 
 function isUvInstalled(): boolean {
@@ -133,7 +182,13 @@ export function getUvVersion(): string | null {
   if (!uvPath) return null;
 
   try {
-    const result = spawnVersionProbe(uvPath, ['--version']);
+    const [uvExe, uvVersionArgs] = IS_WINDOWS && !isAbsolute(uvPath)
+      ? (['cmd.exe', ['/d', '/c', uvPath, '--version']] as const)
+      : ([uvPath, ['--version']] as const);
+    const result = spawnSync(uvExe, uvVersionArgs, {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     return result.status === 0 ? result.stdout.trim() : null;
   } catch (error) {
     const err = error instanceof Error ? error : new Error(String(error));
@@ -181,7 +236,25 @@ function runBunInstaller(): void {
 
 function installBun(): void {
   try {
-    runBunInstaller();
+    if (IS_WINDOWS) {
+      childProcess.execSync('powershell -c "irm bun.sh/install.ps1 | iex"', {
+        stdio: 'pipe',
+        timeout: INSTALL_TIMEOUT_MS,
+        shell: process.env.ComSpec ?? 'cmd.exe',
+      });
+    } else {
+      childProcess.execSync('curl -fsSL https://bun.sh/install | bash', {
+        stdio: 'pipe',
+        timeout: INSTALL_TIMEOUT_MS,
+        shell: '/bin/bash',
+      });
+    }
+
+    if (!isBunInstalled()) {
+      throw new Error(
+        'Bun installation completed but binary not found. Please restart your terminal and try again.',
+      );
+    }
   } catch (error) {
     const err = error instanceof Error ? error : new Error(String(error));
     const manualInstructions = IS_WINDOWS
@@ -219,7 +292,25 @@ function runUvInstaller(): void {
 
 function installUv(): void {
   try {
-    runUvInstaller();
+    if (IS_WINDOWS) {
+      childProcess.execSync('powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"', {
+        stdio: 'pipe',
+        timeout: INSTALL_TIMEOUT_MS,
+        shell: process.env.ComSpec ?? 'cmd.exe',
+      });
+    } else {
+      childProcess.execSync('curl -LsSf https://astral.sh/uv/install.sh | sh', {
+        stdio: 'pipe',
+        timeout: INSTALL_TIMEOUT_MS,
+        shell: '/bin/bash',
+      });
+    }
+
+    if (!isUvInstalled()) {
+      throw new Error(
+        'uv installation completed but binary not found. Please restart your terminal and try again.',
+      );
+    }
   } catch (error) {
     const err = error instanceof Error ? error : new Error(String(error));
     const manualInstructions = IS_WINDOWS
@@ -241,6 +332,66 @@ function installUv(): void {
  * we resolve subpaths, never a pinned version.
  */
 const ZOD_REQUIRED_SUBPATHS = ['zod/v3', 'zod/v4', 'zod/v4-mini'] as const;
+const TREE_SITTER_VERSION_TIMEOUT_MS = 10_000;
+
+export function treeSitterCliBinaryPath(targetDir: string): string {
+  return join(
+    targetDir,
+    'node_modules',
+    'tree-sitter-cli',
+    IS_WINDOWS ? 'tree-sitter.exe' : 'tree-sitter',
+  );
+}
+
+export function isTreeSitterCliBinaryUsable(targetDir: string): boolean {
+  const result = spawnSync(treeSitterCliBinaryPath(targetDir), ['--version'], {
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: TREE_SITTER_VERSION_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return result.status === 0
+    && /^tree-sitter \d+\.\d+\.\d+(?:\s|$)/.test((result.stdout ?? '').trim());
+}
+
+/**
+ * Runtime installs suppress all dependency lifecycle scripts to avoid running
+ * unbounded transitive postinstalls. tree-sitter-cli is the one intentional
+ * exception: its install script downloads the platform CLI used by smart-explore.
+ * Run only that top-level script, with the installer's existing timeout.
+ */
+export async function ensureTreeSitterCliBinary(
+  targetDir: string,
+  isUsable: (targetDir: string) => boolean = isTreeSitterCliBinaryUsable,
+): Promise<void> {
+  const binaryPath = treeSitterCliBinaryPath(targetDir);
+  if (isUsable(targetDir)) return;
+
+  const cliDir = join(targetDir, 'node_modules', 'tree-sitter-cli');
+  const installScript = join(cliDir, 'install.js');
+  if (!existsSync(installScript)) {
+    throw new Error(`tree-sitter-cli install script not found: ${installScript}`);
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    execFile(process.execPath, [installScript], {
+      cwd: cliDir,
+      timeout: INSTALL_TIMEOUT_MS,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+    }, (error, stdout, stderr) => {
+      if (error) {
+        reject(Object.assign(error, { stdout, stderr }));
+        return;
+      }
+      resolve();
+    });
+  });
+
+  if (!isUsable(targetDir)) {
+    throw new Error(`tree-sitter-cli install completed without creating a working executable ${binaryPath}`);
+  }
+}
 
 export function verifyCriticalModules(targetDir: string): void {
   const pkg = JSON.parse(readFileSync(join(targetDir, 'package.json'), 'utf-8'));
@@ -290,6 +441,10 @@ export function verifyCriticalModules(targetDir: string): void {
         unresolvable.push(subpath);
       }
     }
+  }
+
+  if (dependencies.includes('tree-sitter-cli') && !isTreeSitterCliBinaryUsable(targetDir)) {
+    unresolvable.push('tree-sitter-cli executable');
   }
 
   if (unresolvable.length > 0) {
@@ -428,24 +583,72 @@ export async function installPluginDependencies(targetDir: string, bunPath: stri
     throw new Error(`installPluginDependencies: no package.json at ${targetDir}`);
   }
 
-  const bunCmd = IS_WINDOWS && bunPath.includes(' ') ? `"${bunPath}"` : bunPath;
+  const installArgs = getPluginDependencyInstallArgs();
 
-  // Per CHANGELOG v12.6.1 -> v12.6.2: tree-sitter-swift's nested
-  // tree-sitter-cli postinstall downloads a Rust binary and can hang the
-  // install. Bun honors trustedDependencies; npm does not. We additionally
-  // pass --ignore-scripts as belt-and-suspenders and bound it with a timeout.
-  // Async exec (not execSync): a blocked event loop freezes the installer's
-  // clack spinner for the duration of the install, which reads as a stall.
-  const runBunInstall = (): Promise<void> =>
-    new Promise<void>((resolve, reject) => {
-      exec(`${bunCmd} install --frozen-lockfile --ignore-scripts`, {
+  try {
+    // Per CHANGELOG v12.6.1 -> v12.6.2: tree-sitter-swift's nested
+    // tree-sitter-cli postinstall downloads a Rust binary and can hang the
+    // install. Bun honors trustedDependencies; npm does not, so we rely on Bun's
+    // trustedDependencies gate here and still bound the install with a timeout.
+    // Async spawn (not spawnSync): a blocked event loop freezes the installer's
+    // clack spinner for the duration of the install, which reads as a stall.
+    await new Promise<void>((resolve, reject) => {
+      const child = childProcess.spawn(bunPath, installArgs, {
         cwd: targetDir,
-        timeout: INSTALL_TIMEOUT_MS,
-        maxBuffer: 16 * 1024 * 1024,
-        ...(IS_WINDOWS ? { shell: process.env.ComSpec ?? 'cmd.exe' } : {}),
-      }, (error, stdout, stderr) =>
-        // exec errors don't carry stdio; attach so describeExecError can report it.
-        error ? reject(Object.assign(error, { stdout, stderr })) : resolve());
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill();
+      }, INSTALL_TIMEOUT_MS);
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutChunks.push(chunk);
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrChunks.push(chunk);
+      });
+
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        reject(Object.assign(error, {
+          stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf-8'),
+        }));
+      });
+
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        if (code === 0) {
+          resolve();
+          return;
+        }
+
+        if (timedOut) {
+          reject(Object.assign(
+            new Error(`bun install timed out after ${INSTALL_TIMEOUT_MS}ms`),
+            {
+              stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
+              stderr: Buffer.concat(stderrChunks).toString('utf-8'),
+            },
+          ));
+          return;
+        }
+
+        const signalSuffix = signal ? ` (signal: ${signal})` : '';
+        reject(Object.assign(
+          new Error(`bun install exited with code ${code ?? 'null'}${signalSuffix}`),
+          {
+            stdout: Buffer.concat(stdoutChunks).toString('utf-8'),
+            stderr: Buffer.concat(stderrChunks).toString('utf-8'),
+          },
+        ));
+      });
     });
 
   try {
@@ -455,7 +658,18 @@ export async function installPluginDependencies(targetDir: string, bunPath: stri
     throw new Error(`bun install failed in ${targetDir}\n${describeExecError(err)}`);
   }
 
+  try {
+    await ensureTreeSitterCliBinary(targetDir);
+  } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    throw new Error(`tree-sitter-cli setup failed in ${targetDir}\n${describeExecError(err)}`);
+  }
+
   verifyCriticalModules(targetDir);
+}
+
+export function getPluginDependencyInstallArgs(): string[] {
+  return ['install', '--frozen-lockfile'];
 }
 
 export function readInstallMarker(targetDir: string): MarkerSchema | null {
@@ -494,8 +708,22 @@ export function writeInstallMarker(
   writeFileSync(markerPath(targetDir), JSON.stringify(payload));
 }
 
+function pluginDeclaresTreeSitterCli(targetDir: string): boolean {
+  try {
+    const pkg = JSON.parse(readFileSync(join(targetDir, 'package.json'), 'utf-8'));
+    return Object.keys(pkg.dependencies || {}).includes('tree-sitter-cli');
+  } catch {
+    // [ANTI-PATTERN IGNORED]: a missing or unparseable package.json in an
+    // incomplete/partial install is an expected negative — treat it as "does
+    // not declare tree-sitter-cli" so the caller re-provisions rather than
+    // throwing.
+    return false;
+  }
+}
+
 export function isInstallCurrent(targetDir: string, expectedVersion: string): boolean {
-  if (!existsSync(join(targetDir, 'node_modules'))) return false;
+  const installDir = resolveInstallTargetDir(targetDir);
+  if (!existsSync(join(installDir, 'node_modules'))) return false;
   const marker = readInstallMarker(targetDir);
   if (!marker) return false;
   if (marker.version !== expectedVersion) return false;
@@ -503,5 +731,13 @@ export function isInstallCurrent(targetDir: string, expectedVersion: string): bo
   if (currentBun && !marker.bun) return false;
   if (!currentBun && marker.bun) return false;
   if (currentBun && marker.bun && currentBun !== marker.bun) return false;
+  // A present marker is not sufficient if the smart-explore runtime it vouches
+  // for is missing. A prior install can write .install-version and later lose
+  // (or never have downloaded) the tree-sitter-cli executable; without this
+  // check the install fast path treats that cache as current and skips the
+  // provisioning/validation that would repair it, leaving smart-explore broken.
+  if (pluginDeclaresTreeSitterCli(runtimeRoot) && !isTreeSitterCliBinaryUsable(runtimeRoot)) {
+    return false;
+  }
   return true;
 }

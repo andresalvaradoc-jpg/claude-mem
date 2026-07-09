@@ -2,11 +2,12 @@ import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:te
 import net from 'net';
 import {
   isPortInUse,
+  probePortBind,
   waitForHealth,
   waitForPortFree,
   getInstalledPluginVersion,
-  getRunningWorkerVersion,
-  checkVersionMatch
+  checkVersionMatch,
+  isLikelyClaudeMemWorkerCommand
 } from '../../src/services/infrastructure/index.js';
 
 describe('HealthMonitor', () => {
@@ -106,8 +107,28 @@ describe('HealthMonitor', () => {
       const result = await isPortInUse(37777);
 
       expect(result).toBe(false);
-      
+
       spy.mockRestore();
+    });
+  });
+
+  describe('isLikelyClaudeMemWorkerCommand', () => {
+    it('recognizes a Bun-launched claude-mem worker-service daemon', () => {
+      const commandLine = 'bun.exe D:\\tools\\claude-mem\\plugin\\scripts\\worker-service.cjs --daemon';
+
+      expect(isLikelyClaudeMemWorkerCommand(commandLine)).toBe(true);
+    });
+
+    it('recognizes the compiled claude-mem worker binary', () => {
+      const commandLine = 'C:\\Users\\test\\.claude\\plugins\\cache\\thedotmack\\claude-mem\\13.6.1\\plugin\\scripts\\claude-mem --daemon';
+
+      expect(isLikelyClaudeMemWorkerCommand(commandLine)).toBe(true);
+    });
+
+    it('does not match unrelated processes on the same port', () => {
+      const commandLine = 'C:\\Program Files\\Some App\\server.exe --port 37778';
+
+      expect(isLikelyClaudeMemWorkerCommand(commandLine)).toBe(false);
     });
   });
 

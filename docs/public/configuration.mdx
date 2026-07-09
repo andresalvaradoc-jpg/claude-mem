@@ -20,8 +20,46 @@ Settings are managed in `~/.claude-mem/settings.json`. The file is auto-created 
 | `CLAUDE_MEM_CONTEXT_OBSERVATIONS` | `50`                        | Number of observations to inject      |
 | `CLAUDE_MEM_WORKER_PORT`      | `37700 + (uid % 100)`           | Worker service port (per-user default; override for fixed port) |
 | `CLAUDE_MEM_WORKER_HOST`      | `127.0.0.1`                     | Worker service host address           |
+| `CLAUDE_MEM_WORKER_AUTOSTART` | `true`                          | When `false`, hooks won't lazy-spawn the worker daemon — an opt-out for server-beta-only or externally-managed deployments. Default `true` preserves existing behavior (you lose worker-only features like the viewer, corpus/skills, and semantic injection when off) |
 | `CLAUDE_MEM_DATA_DIR`         | `~/.claude-mem`                 | Data root — every other path (database, chroma, logs, settings.json, worker.pid) derives from this |
 | `CLAUDE_MEM_SKIP_TOOLS`       | `ListMcpResourcesTool,SlashCommand,Skill,TodoWrite,AskUserQuestion` | Comma-separated tools to exclude from observations |
+| `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` | `false`               | When `true`, skip **every** subagent observation (any tool call carrying an `agentId`). See [Subagent & Dynamic Workflow filtering](#subagent--dynamic-workflow-filtering). |
+| `CLAUDE_MEM_SKIP_AGENT_TYPES` | _(empty)_                       | Comma-separated `agent_type` values to skip, e.g. `workflow-subagent,Explore,Plan`. Main-session observations are unaffected. |
+
+### Subagent & Dynamic Workflow filtering
+
+Claude Code [Dynamic Workflows](https://code.claude.com/docs/en/workflows) fan a single
+prompt out to tens-to-hundreds of parallel subagents (`agent_type: workflow-subagent`).
+Every tool call by every subagent fires a `PostToolUse` hook, so claude-mem creates one
+provider-analyzed observation per call — a single run can emit **hundreds-to-thousands**
+of low-signal observations. That can exhaust the configured provider's free-tier quota
+(HTTP 429) and drop the rest of the run, including valuable main-session work.
+
+Two settings let you filter these out **before** any worker round-trip or provider call.
+Both default to off, so existing behavior is preserved.
+
+- **Drop all subagent noise (recommended for heavy workflow users):**
+
+  ```json
+  { "CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS": "true" }
+  ```
+
+  This is the robust lever — it keys off the presence of an `agentId`, so it catches
+  every subagent regardless of type. Main-session observations are kept.
+
+- **Surgically drop specific agent types** (keep some subagents, drop others):
+
+  ```json
+  { "CLAUDE_MEM_SKIP_AGENT_TYPES": "workflow-subagent" }
+  ```
+
+  Add a comma-separated list of `agent_type` values. The two settings combine as a
+  union: an observation is skipped if the global toggle matches **or** its `agent_type`
+  is in the list.
+
+> Subagent **summaries** are already skipped automatically; these settings add the same
+> control for **observations**. Durable cross-session knowledge generally comes from the
+> main session, so dropping ephemeral subagent steps usually improves signal-to-noise.
 
 ### Gemini Provider Settings
 
@@ -52,8 +90,39 @@ Gateway credentials live in `~/.claude-mem/.env`, not `settings.json`.
 | `ANTHROPIC_BASE_URL` | none | LiteLLM or Anthropic-compatible gateway URL for the Claude Agent SDK path |
 | `ANTHROPIC_AUTH_TOKEN` | none | Optional LiteLLM master key or virtual key |
 | `ANTHROPIC_API_KEY` | none | Direct Anthropic API key; normally omit this in LiteLLM gateway mode |
+| `OLLAMA_BASE_URL` | none | Ollama gateway URL for Claude Code-based models, e.g. `https://cloud.ollama.ai` |
+| `OLLAMA_API_KEY` | none | Ollama Cloud API key for secure model access |
+| `OLLAMA_MODEL` | `minimax-m3:cloud` | Ollama model identifier to use when communicating with Ollama Cloud (tested locally: `minimax-m3:cloud`) |
 
 Use [LiteLLM Gateway](configuration/litellm-gateway) when you want `CLAUDE_MEM_PROVIDER=claude` to route through LiteLLM while preserving the Claude Agent SDK worker path.
+
+### Ollama Setup
+
+To use Ollama (local gateway or Ollama Cloud) with `claude-mem`, persist the gateway credentials in `~/.claude-mem/.env` (the worker reads this file at startup). Example `~/.claude-mem/.env`:
+
+```text
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_API_KEY=your-ollama-api-key
+OLLAMA_MODEL=minimax-m3:cloud
+```
+
+Quick checks and testing:
+
+- Ensure the Ollama service is running and the model is installed locally (`$OLLAMA_BASE_URL/v1/models` lists available models).
+- Use the provided helper to print a curl example and run a quick request:
+
+```powershell
+Set-Location -Path 'C:\Claude\claude-mem'
+& 'C:\Claude\scripts\test_ollama.ps1'
+```
+
+- The recommended tested model is `minimax-m3:cloud`; if you prefer a different model, set `OLLAMA_MODEL` accordingly and verify it appears in the model list.
+
+Notes:
+
+- `~/.claude-mem/.env` is used for gateway credentials only; core settings remain in `~/.claude-mem/settings.json`.
+- If you run Ollama on a remote host, set `OLLAMA_BASE_URL` to the reachable URL (include scheme and port).
+
 
 ### System Configuration
 
@@ -63,6 +132,34 @@ Use [LiteLLM Gateway](configuration/litellm-gateway) when you want `CLAUDE_MEM_P
 | `CLAUDE_MEM_LOG_LEVEL`        | `INFO`                          | Log verbosity (DEBUG, INFO, WARN, ERROR, SILENT) |
 | `CLAUDE_MEM_PYTHON_VERSION`   | `3.13`                          | Python version for chroma-mcp         |
 | `CLAUDE_CODE_PATH`            | _(auto-detect)_                 | Path to Claude Code CLI (for Windows) |
+| `CLAUDE_MEM_PROJECT_NAME_SOURCE` | `path`                       | How the project name is derived: `path` (folder/git-root basename) or `git-remote` (stable `org/repo` slug from the git `origin` URL — survives directory renames). Opt-in; `path` preserves existing behavior |
+
+### Near-Duplicate Deduplication
+
+Opt-in (off by default) dedup of observations whose titles describe the same recurring
+work but are worded slightly differently, so `content_hash` (byte-identical only) misses them.
+Two deterministic tiers:
+
+- **Tier 0 — exact-normalized-title** → safe silent auto-merge: a new observation whose
+  title matches an existing one after lowercasing / whitespace-collapse / punctuation-strip
+  is collapsed onto the existing row and its `occurrence_count` is bumped (cross-session).
+- **Tier 1 — IDF-weighted similarity** → *review-only* near-duplicate **candidates** are
+  recorded in `observation_dedup_candidates` (never auto-merged), so distinct work that
+  differs only in one rare token (`rdlp-api` vs `rdlp-plugin`) is never silently destroyed.
+
+| Setting                              | Default | Description                           |
+|--------------------------------------|---------|---------------------------------------|
+| `CLAUDE_MEM_DEDUP_ENABLED`           | `false` | Master switch. Off = byte-identical legacy behavior |
+| `CLAUDE_MEM_DEDUP_COSINE_THRESHOLD`  | `0.80`  | Min IDF-weighted cosine for a Tier-1 candidate |
+| `CLAUDE_MEM_DEDUP_IDF_VETO_DF`       | `10`    | A title token in ≤ N project rows is "discriminating" and vetoes a merge |
+| `CLAUDE_MEM_DEDUP_MIN_SHARED_TOKENS` | `2`     | Require ≥ N shared tokens before scoring (kills sparse-vector noise) |
+| `CLAUDE_MEM_DEDUP_MIN_PROJECT_DOCS`  | `10`    | Cold-start gate: skip Tier-1 below N docs/project (IDF unreliable) |
+| `CLAUDE_MEM_DEDUP_MAX_SCAN`          | `2000`  | Per-insert Tier-1 candidate-scan cap |
+| `CLAUDE_MEM_DEDUP_MAX_BACKFILL_ROWS` | `50000` | `dedup-scan` skips a project larger than this (memory safety) |
+
+After enabling on an existing database, run a one-time scan to backfill the IDF model and
+surface accumulated near-duplicates: `POST /api/dedup/scan` (worker, localhost-only).
+Review candidates via `GET /api/dedup/candidates?project=<name>`.
 
 ## Model Configuration
 
@@ -194,6 +291,26 @@ Claude-mem can automatically generate `CLAUDE.md` files in your project folders 
 | `CLAUDE_MEM_FOLDER_CLAUDEMD_ENABLED` | `false` | Enable auto-generation of folder CLAUDE.md files |
 
 See [Folder Context Files](usage/folder-context) for full documentation on how this feature works, configuration options, and git integration recommendations.
+
+## Per-Project Configuration (`.claude-mem.json`)
+
+You can drop a `.claude-mem.json` file in a project to override per-project behavior. It is read from the project (walking up from the working directory to your home directory), so committing it travels with the repo.
+
+### Pinning the project name
+
+By default the project name is the git repo root's folder name (or the working-directory basename when not in a repo). Set `projectName` to pin it explicitly:
+
+```json
+{
+  "projectName": "my-app"
+}
+```
+
+This is useful when you keep several independent copies or clones of the same project in differently-named folders (e.g. `my-app`, `my-app-2`, `my-app-3`). Give each a `.claude-mem.json` with the same `projectName` and they all share one memory/project instead of being split by folder name.
+
+- The configured name takes precedence over both the git-repo-root and basename derivation.
+- It also applies inside git worktrees, collapsing the usual `parent/worktree` composite to the single configured name.
+- `project_name` (snake_case) is accepted as an alias. An empty or non-string value is ignored and the default derivation is used.
 
 ## Context Injection Configuration
 

@@ -6,6 +6,37 @@ import { logger } from '../utils/logger.js';
 import { sanitizeEnv } from './env-sanitizer.js';
 import { paths } from '../shared/paths.js';
 
+function parseCmdFile(cmdPath: string): { node: string; script: string } | null {
+  try {
+    const content = readFileSync(cmdPath, 'utf-8');
+    const match = content.match(/"%_prog%"\s+"([^"]+)"/);
+    if (!match || !match[1]) {
+      return null;
+    }
+
+    let scriptPath = match[1];
+    const cmdDir = path.dirname(cmdPath);
+    if (scriptPath.startsWith('%~dp0\\') || scriptPath.startsWith('%dp0\\')) {
+      scriptPath = scriptPath.replace(/^%~?dp0\\/, cmdDir + '\\');
+    } else if (scriptPath.startsWith('%~dp0') || scriptPath.startsWith('%dp0')) {
+      scriptPath = scriptPath.replace(/^%~?dp0/, cmdDir);
+    }
+
+    scriptPath = scriptPath.replace(/\\/g, path.sep);
+
+    if (!existsSync(scriptPath)) {
+      return null;
+    }
+
+    const localNodePath = path.join(cmdDir, 'node.exe');
+    const node = existsSync(localNodePath) ? localNodePath : 'node';
+
+    return { node, script: scriptPath };
+  } catch {
+    return null;
+  }
+}
+
 const REAP_SESSION_SIGTERM_TIMEOUT_MS = 5_000;
 const REAP_SESSION_SIGKILL_TIMEOUT_MS = 1_000;
 
@@ -65,10 +96,6 @@ export interface PidInfo {
   startToken?: string;
 }
 
-// Windows lacks a cheap /proc-style start-time read and `ps lstart`, so we
-// shell to PowerShell's CIM (wmic is removed on Windows 11). The lookup is
-// ~100-300ms, so cache per-pid for 5s to avoid re-shelling when the same PID
-// is validated repeatedly within one spawn-decision window.
 const WINDOWS_START_TOKEN_CACHE_TTL_MS = 5_000;
 const windowsStartTokenCache = new Map<number, { token: string | null; capturedAtMs: number }>();
 
@@ -106,7 +133,25 @@ function captureWindowsStartToken(pid: number): string | null {
 
   let token: string | null = null;
   try {
-    token = queryWindowsCreationDate(pid);
+    const result = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `(Get-CimInstance Win32_Process -Filter \"ProcessId=${pid}\").CreationDate.ToString('yyyyMMddHHmmss.ffffff')`
+      ],
+      {
+        encoding: 'utf-8',
+        timeout: 5000,
+        windowsHide: true,
+        env: { ...sanitizeEnv(process.env), LC_ALL: 'C', LANG: 'C' }
+      }
+    );
+    if (result.status === 0) {
+      const trimmed = result.stdout.trim();
+      token = trimmed.length > 0 ? trimmed : null;
+    }
   } catch (error: unknown) {
     logger.debug('SYSTEM', 'captureProcessStartToken: powershell CIM lookup failed', {
       pid,
@@ -140,18 +185,59 @@ export function captureProcessStartToken(pid: number): string | null {
   }
 
   if (process.platform === 'win32') {
-    return captureWindowsStartToken(pid);
+    // Until this branch existed, Windows always returned null, which made
+    // verifyPidFileOwnership() short-circuit at `currentToken === null →
+    // return true`. The net effect was that PID reuse went completely
+    // undetected — when claude-mem's worker died and Windows reassigned
+    // its PID to an unrelated process (issue #2578: SignalRgbLauncher.exe
+    // is the example reported), `claude-mem status` happily reported the
+    // worker as healthy and `start` refused to launch a fresh one, leaving
+    // the user with a permanent deadlock.
+    //
+    // Capture (StartTime.Ticks, ProcessName) via PowerShell. The combination
+    // is robust against both kinds of PID reuse:
+    //   - Same image restarted (e.g. `bun.exe` crashed and OS assigned
+    //     the PID to a fresh `bun.exe`): StartTime.Ticks differ.
+    //   - Different image inherits PID (#2578 scenario): ProcessName differs.
+    // Get-Process is faster than Get-CimInstance and works without elevation
+    // for processes owned by the current user (the common case for a
+    // user-installed CC plugin).
+    try {
+      const psScript = `try{$p=Get-Process -Id ${pid} -ErrorAction Stop; "$($p.StartTime.Ticks)|$($p.ProcessName)"}catch{}`;
+      const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+        encoding: 'utf-8',
+        timeout: 3000,
+        windowsHide: true,
+      });
+      // Idiomatic spawnSync guard: result.error is set on spawn-time
+      // failures (ENOENT, EACCES), result.status is null when the child
+      // never exited normally (timeout, signaled). We treat any of these
+      // as "no token available" and fall through to verifyPidFileOwnership
+      // trusting the live PID — the same behavior as before this branch
+      // existed, so no regression on Windows hosts where PowerShell is
+      // somehow unavailable.
+      if (result.error || result.status !== 0) return null;
+      const token = result.stdout.trim();
+      return token.length > 0 ? token : null;
+    } catch (error: unknown) {
+      logger.debug('SYSTEM', 'captureProcessStartToken: PowerShell exec failed', {
+        pid,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
   }
 
   try {
     const result = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], {
       encoding: 'utf-8',
       timeout: 2000,
-      // Uniform spawn-env discipline: sanitize even for read-only system
-      // binaries so the spawn-env CI check stays a single rule (#2357/#2375).
       env: { ...sanitizeEnv(process.env), LC_ALL: 'C', LANG: 'C' }
     });
-    if (result.status !== 0) return null;
+    // Same idiomatic spawnSync guard as the Windows branch above —
+    // result.error covers spawn-time failures, result.status !== 0 covers
+    // non-zero exits and signal-killed children.
+    if (result.error || result.status !== 0) return null;
     const token = result.stdout.trim();
     return token.length > 0 ? token : null;
   } catch (error: unknown) {
@@ -494,7 +580,18 @@ export async function ensureSdkProcessExit(
   await Promise.race([sigkillExit, sigkillTimeout]);
 }
 
-const TOTAL_PROCESS_HARD_CAP = 10;
+export const DEFAULT_TOTAL_PROCESS_HARD_CAP = 10;
+
+// Absolute ceiling on concurrent SDK subprocesses, sitting above the per-session
+// CLAUDE_MEM_MAX_CONCURRENT_AGENTS pool. Env-configurable so a high-throughput
+// batch backfill against a local model, where cloud rate limits don't apply, can
+// lift it. Non-positive / unparseable values fall back to the default.
+export function resolveTotalProcessHardCap(raw: string | undefined): number {
+  const parsed = parseInt(raw ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_TOTAL_PROCESS_HARD_CAP;
+}
+
+const TOTAL_PROCESS_HARD_CAP = resolveTotalProcessHardCap(process.env.CLAUDE_MEM_TOTAL_PROCESS_HARD_CAP);
 const SLOT_RECHECK_INTERVAL_MS = 5_000;
 const slotWaiters: Array<() => void> = [];
 
@@ -583,23 +680,19 @@ export interface SpawnedSdkProcess {
 export interface SpawnSdkOptions {
   command: string;
   args: string[];
+  extraArgs?: string[];
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
 }
 
-export function spawnSdkProcess(
-  sessionDbId: number,
-  options: SpawnSdkOptions
-): { process: SpawnedSdkProcess; pid: number; pgid: number } | null {
-  const registry = getProcessRegistry();
-
-  const useCmdWrapper = process.platform === 'win32' && options.command.endsWith('.cmd');
-  const env = sanitizeEnv(options.env ?? process.env);
-
+export function normalizeSpawnSdkArgs(args: string[], extraArgs: string[] = []): string[] {
   const filteredArgs: string[] = [];
-  for (const arg of options.args) {
+  for (const arg of args) {
     if (arg === '') {
+      // The SDK encodes optional flag/value pairs as `--flag ''` when the
+      // value is absent. Strip the whole pair, but only when the preceding
+      // token is a long option so positional args are left untouched.
       if (filteredArgs.length > 0 && filteredArgs[filteredArgs.length - 1].startsWith('--')) {
         filteredArgs.pop();
       }
@@ -608,17 +701,24 @@ export function spawnSdkProcess(
     filteredArgs.push(arg);
   }
 
+  // Unix: detached:true causes the kernel to setpgid() on the child so the
+  // child becomes leader of a new process group whose pgid equals its pid.
+  // Windows: detached:true would let claude.exe outlive the worker AND
+  // documents windowsHide as "undefined behavior" when combined — visible
+  // GUI windows pop per assistant turn (#2190, #2198). On Windows we want
+  // claude.exe to die with the parent and stay hidden, so detached:false.
+  //
+  // stdin must be 'pipe' (not 'ignore') because SpawnedSdkProcess.stdin is
+  // typed NonNullable<...> and the Claude Agent SDK consumes that pipe to
+  // stream prompts in. With 'ignore', child.stdin would be null and the
+  // null-check below (line ~737) would tear the child down immediately.
   const isWin = process.platform === 'win32';
-  const child = useCmdWrapper
-    ? spawnHidden('cmd.exe', ['/d', '/c', options.command, ...filteredArgs], {
-        cwd: options.cwd,
-        env,
-        detached: !isWin,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        signal: options.signal,
-        windowsHide: true,
-      })
-    : spawnHidden(options.command, filteredArgs, {
+  let child: ChildProcess;
+
+  if (isWin && options.command.endsWith('.cmd')) {
+    const parsed = parseCmdFile(options.command);
+    if (parsed) {
+      child = spawnHidden(parsed.node, [parsed.script, ...filteredArgs], {
         cwd: options.cwd,
         env,
         detached: !isWin,
@@ -626,6 +726,26 @@ export function spawnSdkProcess(
         signal: options.signal,
         windowsHide: true,
       });
+    } else {
+      child = spawnHidden('cmd.exe', ['/d', '/c', options.command, ...filteredArgs], {
+        cwd: options.cwd,
+        env,
+        detached: !isWin,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        signal: options.signal,
+        windowsHide: true,
+      });
+    }
+  } else {
+    child = spawnHidden(options.command, filteredArgs, {
+      cwd: options.cwd,
+      env,
+      detached: !isWin,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      signal: options.signal,
+      windowsHide: true,
+    });
+  }
 
   child.on('error', (err: Error) => {
     logger.warn('SDK_SPAWN', `[session-${sessionDbId}] child emitted error event`, {
@@ -644,10 +764,6 @@ export function spawnSdkProcess(
   const pid = child.pid;
   const pgid = pid; 
 
-  // Keep the tail of stderr so a non-zero exit can say WHY at WARN level.
-  // Without this, a CLI that dies at flag parsing ("error: unknown option…")
-  // logs only an opaque {code=1} and the real cause is invisible unless the
-  // worker happens to run at DEBUG.
   const STDERR_TAIL_MAX_CHARS = 2048;
   let stderrTail = '';
   if (child.stderr) {
@@ -671,8 +787,6 @@ export function spawnSdkProcess(
     registry.unregister(recordId);
   });
 
-  // 'close', not 'exit': 'exit' can fire while piped stderr still holds
-  // buffered data, truncating the tail. 'close' waits for all stdio to drain.
   child.on('close', (code: number | null, signal: string | null) => {
     if (code !== 0) {
       const tail = stderrTail.trim();
@@ -712,23 +826,7 @@ export function spawnSdkProcess(
   return { process: spawned, pid, pgid };
 }
 
-function sigtermDuplicateSdkProcess(record: ManagedProcessRecord, sessionDbId: number): void {
-  if (typeof record.pgid === 'number') {
-    if (process.platform !== 'win32') {
-      process.kill(-record.pgid, 'SIGTERM');
-    } else {
-      process.kill(record.pid, 'SIGTERM');
-    }
-  } else {
-    process.kill(record.pid, 'SIGTERM');
-  }
-  logger.warn('PROCESS', `Killing duplicate SDK process PID ${record.pid} before spawning new one for session ${sessionDbId}`, {
-    existingPid: record.pid,
-    sessionDbId,
-  });
-}
-
-export function createSdkSpawnFactory(sessionDbId: number) {
+export function createSdkSpawnFactory(sessionDbId: number, extraArgs: string[] = []) {
   return (spawnOptions: SpawnSdkOptions): SpawnedSdkProcess => {
     const registry = getProcessRegistry();
 
@@ -751,7 +849,10 @@ export function createSdkSpawnFactory(sessionDbId: number) {
       }
     }
 
-    const result = spawnSdkProcess(sessionDbId, spawnOptions);
+    const result = spawnSdkProcess(sessionDbId, {
+      ...spawnOptions,
+      extraArgs: [...(spawnOptions.extraArgs ?? []), ...extraArgs],
+    });
     if (!result) {
       throw new Error(`Failed to spawn SDK subprocess for session ${sessionDbId}`);
     }

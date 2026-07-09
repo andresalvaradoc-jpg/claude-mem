@@ -3,13 +3,56 @@ import { logger } from '../../../utils/logger.js';
 import type { SessionManager } from '../SessionManager.js';
 import type { DatabaseManager } from '../DatabaseManager.js';
 import type { SessionEventBroadcaster } from '../events/SessionEventBroadcaster.js';
-import { stripMemoryTags } from '../../../utils/tag-stripping.js';
+import type { ParsedSummary } from '../../../sdk/parser.js';
+import { stripMemoryTagsFromJson } from '../../../utils/tag-stripping.js';
+import { redactSensitive, getRedactionConfig } from '../../../utils/redaction.js';
 import { isProjectExcluded } from '../../../utils/project-filter.js';
+import { shouldSkipAgentObservation } from '../../../shared/should-skip-agent-observation.js';
 import { SettingsDefaultsManager } from '../../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../../shared/paths.js';
 import { getProjectContext } from '../../../utils/project-name.js';
 import { normalizePlatformSource } from '../../../shared/platform-source.js';
 import { PrivacyCheckValidator } from '../validation/PrivacyCheckValidator.js';
+import { computeFoldKey, getDedupFoldConfig } from '../dedup-fold.js';
+import { EventEmitter } from 'events';
+
+export interface SummaryStoredEvent {
+  sessionId: string;
+  messageId: number;
+}
+
+class IngestEventBus extends EventEmitter {
+  private readonly recentStored = new Map<string, { event: SummaryStoredEvent; at: number }>();
+  private static readonly RECENT_EVENT_TTL_MS = 60_000;
+
+  constructor() {
+    super();
+    this.setMaxListeners(0);
+    this.on('summaryStoredEvent', (evt: SummaryStoredEvent) => {
+      this.recentStored.set(evt.sessionId, { event: evt, at: Date.now() });
+      this.evictExpiredStored();
+    });
+  }
+
+  takeRecentSummaryStored(sessionId: string): SummaryStoredEvent | undefined {
+    const entry = this.recentStored.get(sessionId);
+    if (!entry) return undefined;
+    if (Date.now() - entry.at > IngestEventBus.RECENT_EVENT_TTL_MS) {
+      this.recentStored.delete(sessionId);
+      return undefined;
+    }
+    return entry.event;
+  }
+
+  private evictExpiredStored(): void {
+    const cutoff = Date.now() - IngestEventBus.RECENT_EVENT_TTL_MS;
+    for (const [key, entry] of this.recentStored) {
+      if (entry.at < cutoff) this.recentStored.delete(key);
+    }
+  }
+}
+
+export const ingestEventBus = new IngestEventBus();
 
 interface IngestContext {
   sessionManager: SessionManager;
@@ -44,6 +87,7 @@ export type IngestResult =
 
 export interface ObservationPayload {
   contentSessionId: string;
+  backfill?: boolean;
   toolName: string;
   toolInput: unknown;
   toolResponse: unknown;
@@ -72,6 +116,15 @@ export async function ingestObservation(payload: ObservationPayload): Promise<In
   );
   if (skipTools.has(payload.toolName)) {
     return { ok: true, status: 'skipped', reason: 'tool_excluded' };
+  }
+
+  // #2736 — defense in depth: the hook handler already filters subagent
+  // observations before this HTTP call, but skip again here so any non-hook
+  // caller (direct API, future ingestion paths) is filtered before the
+  // queueObservation → provider request below.
+  const agentSkip = shouldSkipAgentObservation(payload.agentId, payload.agentType, settings);
+  if (agentSkip.skip) {
+    return { ok: true, status: 'skipped', reason: agentSkip.reason! };
   }
 
   const fileOperationTools = new Set(['Edit', 'Write', 'Read', 'NotebookEdit']);
@@ -111,14 +164,33 @@ export async function ingestObservation(payload: ObservationPayload): Promise<In
     return { ok: true, status: 'skipped', reason: 'private' };
   }
 
+  // Compute fold key over the RAW (pre-redaction) input so S2 + S3
+  // both-enabled doesn't collapse two distinct secret-bearing calls onto
+  // the same redacted placeholder. SessionManager will still gate on
+  // dedupConfig.enabled/disabledTools, so always computing here is safe
+  // (sha256 hash, never persisted as secret).
+  const dedupConfig = getDedupFoldConfig();
+  const preComputedFoldKey: string | null = dedupConfig.enabled
+    ? computeFoldKey({
+        tool_name: payload.toolName,
+        tool_input: payload.toolInput,
+        cwd,
+        agent_id: typeof payload.agentId === 'string' ? payload.agentId : undefined,
+      })
+    : null;
+
   const cleanedToolInput = payload.toolInput !== undefined
-    ? stripMemoryTags(JSON.stringify(payload.toolInput))
+    ? stripMemoryTagsFromJson(
+        redactSensitive(JSON.stringify(payload.toolInput), getRedactionConfig()).redacted,
+      )
     : '{}';
   const cleanedToolResponse = payload.toolResponse !== undefined
-    ? stripMemoryTags(JSON.stringify(payload.toolResponse))
+    ? stripMemoryTagsFromJson(
+        redactSensitive(JSON.stringify(payload.toolResponse), getRedactionConfig()).redacted,
+      )
     : '{}';
 
-  await sessionManager.queueObservation(sessionDbId, {
+  const queueResult = await sessionManager.queueObservation(sessionDbId, {
     tool_name: payload.toolName,
     tool_input: cleanedToolInput,
     tool_response: cleanedToolResponse,
@@ -133,9 +205,15 @@ export async function ingestObservation(payload: ObservationPayload): Promise<In
     agentId: typeof payload.agentId === 'string' ? payload.agentId : undefined,
     agentType: typeof payload.agentType === 'string' ? payload.agentType : undefined,
     toolUseId: typeof payload.toolUseId === 'string' ? payload.toolUseId : undefined,
+    foldKey: preComputedFoldKey,
   });
 
   await ensureGeneratorRunning?.(sessionDbId, 'observation');
+
+  if (queueResult?.folded) {
+    return { ok: true, status: 'skipped', reason: 'dedup_folded' };
+  }
+
   eventBroadcaster.broadcastObservationQueued(sessionDbId);
 
   return { ok: true, sessionDbId };

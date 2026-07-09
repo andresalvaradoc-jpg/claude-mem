@@ -1,7 +1,26 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'bun:test';
 import { sanitizeEnv } from '../../src/supervisor/env-sanitizer.js';
 
+const TEST_DATA_DIR = fs.mkdtempSync(join(tmpdir(), 'claude-mem-sanitizer-'));
+const TEST_ENV_FILE = join(TEST_DATA_DIR, '.env');
+const ORIGINAL_ENV_FILE = process.env.CLAUDE_MEM_ENV_FILE;
+
 describe('sanitizeEnv', () => {
+  beforeAll(() => {
+    process.env.CLAUDE_MEM_ENV_FILE = TEST_ENV_FILE;
+  });
+
+  beforeEach(() => {
+    try { fs.unlinkSync(TEST_ENV_FILE); } catch { /* ignore */ }
+  });
+
+  afterAll(() => {
+    if (ORIGINAL_ENV_FILE === undefined) delete process.env.CLAUDE_MEM_ENV_FILE;
+    else process.env.CLAUDE_MEM_ENV_FILE = ORIGINAL_ENV_FILE;
+    fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true });
+  });
+
   it('strips variables with CLAUDECODE_ prefix', () => {
     const result = sanitizeEnv({
       CLAUDECODE_FOO: 'bar',
@@ -28,6 +47,52 @@ describe('sanitizeEnv', () => {
     expect(result.CLAUDE_CODE_SKIP_BEDROCK_AUTH).toBe('1');
     expect(result.CLAUDE_CODE_SKIP_VERTEX_AUTH).toBe('1');
     expect(result.HOME).toBe('/home/user');
+  });
+
+  it('preserves CLAUDE_CODE_SKIP_BEDROCK_AUTH', () => {
+    const result = sanitizeEnv({
+      CLAUDE_CODE_USE_BEDROCK: '1',
+      CLAUDE_CODE_SKIP_BEDROCK_AUTH: '1',
+      PATH: '/usr/bin'
+    });
+
+    expect(result.CLAUDE_CODE_USE_BEDROCK).toBe('1');
+    expect(result.CLAUDE_CODE_SKIP_BEDROCK_AUTH).toBe('1');
+    expect(result.PATH).toBe('/usr/bin');
+  });
+
+  it('preserves CLAUDE_CODE_SKIP_VERTEX_AUTH', () => {
+    const result = sanitizeEnv({
+      CLAUDE_CODE_USE_VERTEX: '1',
+      CLAUDE_CODE_SKIP_VERTEX_AUTH: '1',
+      PATH: '/usr/bin'
+    });
+
+    expect(result.CLAUDE_CODE_USE_VERTEX).toBe('1');
+    expect(result.CLAUDE_CODE_SKIP_VERTEX_AUTH).toBe('1');
+    expect(result.PATH).toBe('/usr/bin');
+  });
+
+  it('keeps Bedrock and Vertex skip-auth flags in shipped runtime bundles', () => {
+    const workerBundle = readFileSync(
+      new URL('../../plugin/scripts/worker-service.cjs', import.meta.url),
+      'utf-8'
+    );
+    const serverBetaBundle = readFileSync(
+      new URL('../../plugin/scripts/server-beta-service.cjs', import.meta.url),
+      'utf-8'
+    );
+    const mcpServerBundle = readFileSync(
+      new URL('../../plugin/scripts/mcp-server.cjs', import.meta.url),
+      'utf-8'
+    );
+
+    expect(workerBundle).toContain('CLAUDE_CODE_SKIP_BEDROCK_AUTH');
+    expect(workerBundle).toContain('CLAUDE_CODE_SKIP_VERTEX_AUTH');
+    expect(serverBetaBundle).toContain('CLAUDE_CODE_SKIP_BEDROCK_AUTH');
+    expect(serverBetaBundle).toContain('CLAUDE_CODE_SKIP_VERTEX_AUTH');
+    expect(mcpServerBundle).toContain('CLAUDE_CODE_SKIP_BEDROCK_AUTH');
+    expect(mcpServerBundle).toContain('CLAUDE_CODE_SKIP_VERTEX_AUTH');
   });
 
   it('strips exact-match variables (CLAUDECODE, CLAUDE_CODE_SESSION, CLAUDE_CODE_ENTRYPOINT, MCP_SESSION_ID)', () => {
@@ -134,6 +199,18 @@ describe('sanitizeEnv', () => {
     expect(result.HOME).toBe('/home/user');
   });
 
+  it('preserves CLAUDE_CODE_USE_FOUNDRY through sanitization', () => {
+    const result = sanitizeEnv({
+      CLAUDE_CODE_USE_FOUNDRY: '1',
+      PATH: '/usr/bin',
+      HOME: '/home/user'
+    });
+
+    expect(result.CLAUDE_CODE_USE_FOUNDRY).toBe('1');
+    expect(result.PATH).toBe('/usr/bin');
+    expect(result.HOME).toBe('/home/user');
+  });
+
   it('preserves proxy env vars (uppercase, lowercase, and npm config) for SDK subprocess network access', () => {
     const result = sanitizeEnv({
       HTTP_PROXY: 'http://corp-proxy:1234',
@@ -170,6 +247,7 @@ describe('sanitizeEnv', () => {
       CLAUDE_CODE_GIT_BASH_PATH: '/usr/bin/bash',
       CLAUDE_CODE_USE_BEDROCK: '1',
       CLAUDE_CODE_USE_VERTEX: '1',
+      CLAUDE_CODE_USE_FOUNDRY: '1',
       CLAUDE_CODE_SKIP_BEDROCK_AUTH: '1',
       CLAUDE_CODE_SKIP_VERTEX_AUTH: '1',
       CLAUDE_CODE_EFFORT_LEVEL: 'high',
@@ -183,6 +261,7 @@ describe('sanitizeEnv', () => {
     expect(result.CLAUDE_CODE_GIT_BASH_PATH).toBe('/usr/bin/bash');
     expect(result.CLAUDE_CODE_USE_BEDROCK).toBe('1');
     expect(result.CLAUDE_CODE_USE_VERTEX).toBe('1');
+    expect(result.CLAUDE_CODE_USE_FOUNDRY).toBe('1');
     expect(result.CLAUDE_CODE_SKIP_BEDROCK_AUTH).toBe('1');
     expect(result.CLAUDE_CODE_SKIP_VERTEX_AUTH).toBe('1');
 

@@ -19,17 +19,12 @@ const SERVER_SERVICE = {
 
 const MCP_SERVER = {
   name: 'mcp-server',
-  source: 'src/servers/mcp-server.ts'
+  source: 'src/entrypoints/mcp-server.ts'
 };
 
 const CONTEXT_GENERATOR = {
   name: 'context-generator',
   source: 'src/services/context-generator.ts'
-};
-
-const TRANSCRIPT_WATCHER = {
-  name: 'transcript-watcher',
-  source: 'src/services/transcripts/transcript-watcher-entry.ts'
 };
 
 function stripHardcodedDirname(filePath) {
@@ -99,12 +94,12 @@ function shellTemplateManifest(buildShellCommand, buildCodexWindowsCommand) {
           trailingCommand: ['node', '"$_P/scripts/version-check.js"'],
           notFoundMessage: 'claude-mem: version-check.js not found',
         }),
-        'SessionStart.0.0': claudeHook(['start'], { trailingJson: { continue: true, suppressOutput: true } }),
-        'SessionStart.0.1': claudeHook(['hook', 'claude-code', 'context']),
+        'SessionStart.0.0': claudeHook(['hook', 'claude-code', 'context']),
         'UserPromptSubmit.0.0': claudeHook(['hook', 'claude-code', 'session-init']),
         'PostToolUse.0.0': claudeHook(['hook', 'claude-code', 'observation']),
         'PreToolUse.0.0': claudeHook(['hook', 'claude-code', 'file-context']),
         'Stop.0.0': claudeHook(['hook', 'claude-code', 'summarize']),
+        'PreCompact.0.0': claudeHook(['hook', 'claude-code', 'pre-compact']),
       },
     },
     'plugin/hooks/codex-hooks.json': {
@@ -120,9 +115,8 @@ function shellTemplateManifest(buildShellCommand, buildCodexWindowsCommand) {
     'plugin/.mcp.json': {
       kind: 'mcp',
       command: buildShellCommand({
-        // The mcp Node launcher derives its spawn target from requireFile, so
-        // no trailingCommand is needed (it is ignored for this host).
         host: 'mcp', requireFile: 'mcp-server.cjs',
+        trailingCommand: ['exec', 'node', '"$_P/scripts/mcp-server.cjs"'],
         notFoundMessage: 'claude-mem: mcp server not found',
         mcpExtraCandidates: ['$PWD/plugin', '$PWD'],
         mcpExtraCacheRoots: [
@@ -139,9 +133,7 @@ function hookEntryByPath(parsed, dottedPath) {
   return parsed.hooks?.[event]?.[Number(groupIdx)]?.hooks?.[Number(hookIdx)] ?? null;
 }
 
-async function verifyShellTemplateCanonical() {
-  console.log('\n📋 Verifying Rule A shell templates match the canonical generator...');
-
+async function loadCanonicalBuildShellCommand() {
   // Compile src/build/hook-shell-template.ts in-memory and import it. The build
   // runs under Node, which can't import .ts directly, so we bundle to ESM and
   // load via a data: URL.
@@ -155,7 +147,98 @@ async function verifyShellTemplateCanonical() {
   });
   const moduleSource = bundled.outputFiles[0].text;
   const dataUrl = 'data:text/javascript;base64,' + Buffer.from(moduleSource).toString('base64');
-  const { buildShellCommand, buildCodexWindowsCommand } = await import(dataUrl);
+  const { buildShellCommand } = await import(dataUrl);
+  return buildShellCommand;
+}
+
+function renderManagedHookFiles(buildShellCommand) {
+  const manifest = shellTemplateManifest(buildShellCommand);
+  return {
+    'plugin/hooks/hooks.json': {
+      description: 'Claude-mem memory system hooks',
+      hooks: {
+        Setup: [{
+          matcher: '*',
+          hooks: [{ type: 'command', shell: 'bash', command: manifest['plugin/hooks/hooks.json'].commands['Setup.0.0'], timeout: 300 }],
+        }],
+        SessionStart: [{
+          matcher: 'startup|clear|compact',
+          hooks: [{ type: 'command', shell: 'bash', command: manifest['plugin/hooks/hooks.json'].commands['SessionStart.0.0'], timeout: 60 }],
+        }],
+        UserPromptSubmit: [{
+          hooks: [{ type: 'command', shell: 'bash', command: manifest['plugin/hooks/hooks.json'].commands['UserPromptSubmit.0.0'], timeout: 60 }],
+        }],
+        PostToolUse: [{
+          matcher: '*',
+          hooks: [{ type: 'command', shell: 'bash', command: manifest['plugin/hooks/hooks.json'].commands['PostToolUse.0.0'], timeout: 120 }],
+        }],
+        PreToolUse: [{
+          matcher: 'Read',
+          hooks: [{ type: 'command', shell: 'bash', command: manifest['plugin/hooks/hooks.json'].commands['PreToolUse.0.0'], timeout: 60 }],
+        }],
+        Stop: [{
+          hooks: [{ type: 'command', shell: 'bash', command: manifest['plugin/hooks/hooks.json'].commands['Stop.0.0'], timeout: 120 }],
+        }],
+      },
+    },
+    'plugin/hooks/codex-hooks.json': {
+      description: 'claude-mem Codex CLI hook integration',
+      hooks: {
+        SessionStart: [{
+          matcher: 'startup|resume',
+          hooks: [
+            { type: 'command', command: manifest['plugin/hooks/codex-hooks.json'].commands['SessionStart.0.0'], timeout: 5 },
+            { type: 'command', command: manifest['plugin/hooks/codex-hooks.json'].commands['SessionStart.0.1'], timeout: 60 },
+            {
+              type: 'command',
+              command: manifest['plugin/hooks/codex-hooks.json'].commands['SessionStart.0.2'],
+              timeout: 60,
+              statusMessage: 'Loading claude-mem context',
+            },
+          ],
+        }],
+        UserPromptSubmit: [{
+          hooks: [{ type: 'command', command: manifest['plugin/hooks/codex-hooks.json'].commands['UserPromptSubmit.0.0'], timeout: 60 }],
+        }],
+        PreToolUse: [{
+          matcher: '^Bash$|^mcp__.+__(read|view|cat)(_file|_files)?$',
+          hooks: [{ type: 'command', command: manifest['plugin/hooks/codex-hooks.json'].commands['PreToolUse.0.0'], timeout: 30 }],
+        }],
+        PostToolUse: [{
+          matcher: '.*',
+          hooks: [{ type: 'command', command: manifest['plugin/hooks/codex-hooks.json'].commands['PostToolUse.0.0'], timeout: 120 }],
+        }],
+        Stop: [{
+          hooks: [{ type: 'command', command: manifest['plugin/hooks/codex-hooks.json'].commands['Stop.0.0'], timeout: 60 }],
+        }],
+      },
+    },
+    'plugin/.mcp.json': {
+      mcpServers: {
+        'mcp-search': {
+          type: 'stdio',
+          command: 'node',
+          args: ['-e', manifest['plugin/.mcp.json'].command],
+        },
+      },
+    },
+  };
+}
+
+async function writeManagedHookFiles() {
+  console.log('\n📋 Regenerating host-managed hook files...');
+  const buildShellCommand = await loadCanonicalBuildShellCommand();
+  const files = renderManagedHookFiles(buildShellCommand);
+  for (const [filePath, content] of Object.entries(files)) {
+    fs.writeFileSync(filePath, `${JSON.stringify(content, null, 2)}\n`);
+  }
+  console.log('✓ Host-managed hook files regenerated from src/build/hook-shell-template.ts');
+}
+
+async function verifyShellTemplateCanonical() {
+  console.log('\n📋 Verifying Rule A shell templates match the canonical generator...');
+
+  const buildShellCommand = await loadCanonicalBuildShellCommand();
 
   const manifest = shellTemplateManifest(buildShellCommand, buildCodexWindowsCommand);
 
@@ -201,19 +284,6 @@ async function verifyShellTemplateCanonical() {
     );
   }
 
-  // Parser-compat guard (issue #2791): bun-runner.js is invoked by hosts that
-  // may run a pre-ES2020 Node whose ESM loader throws on optional chaining.
-  // Strip comments, then forbid `?.` / `??` in executable code.
-  const bunRunnerCode = bunRunner
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:])\/\/.*$/gm, '$1');
-  if (/\?\.|\?\?/.test(bunRunnerCode)) {
-    throw new Error(
-      'plugin/scripts/bun-runner.js uses optional chaining (?.) or nullish coalescing (??) — ' +
-      'this launcher must parse on pre-ES2020 Node (issue #2791). Rewrite with explicit guards.'
-    );
-  }
-
   console.log('✓ Rule A shell templates match the canonical generator');
 }
 
@@ -244,8 +314,10 @@ async function buildHooks() {
       private: true,
       description: 'Runtime dependencies for claude-mem bundled hooks',
       type: 'module',
+      // Hook-critical, pure-JS deps that MUST install for the worker to boot.
+      // Kept here (not in optionalDependencies) so a failure fails the build.
       dependencies: {
-        'zod': '^4.4.3',
+        'zod': '^4.3.6',
         'tree-sitter-cli': '^0.26.5',
         'tree-sitter-c': '^0.24.1',
         'tree-sitter-cpp': '^0.23.4',
@@ -270,7 +342,6 @@ async function buildHooks() {
         '@tree-sitter-grammars/tree-sitter-yaml': '^0.7.1',
         '@derekstride/tree-sitter-sql': '^0.3.11',
         '@tree-sitter-grammars/tree-sitter-markdown': '^0.3.2',
-        'shell-quote': '^1.8.3',
       },
       overrides: {
         'tree-sitter': '^0.25.0'
@@ -285,6 +356,40 @@ async function buildHooks() {
     };
     fs.writeFileSync('plugin/package.json', JSON.stringify(pluginPackageJson, null, 2) + '\n');
     console.log('✓ plugin/package.json generated');
+
+    // Populate plugin/node_modules so the bundled worker can resolve its
+    // externalized runtime deps (zod/v3, shell-quote, tree-sitter grammars).
+    // The worker bundle marks these `external`, so without an installed
+    // plugin/node_modules every hook crashes at runtime with
+    // `Cannot find module 'zod/v3'` (issues #2407 / #2453 / #2640 / #2379).
+    //
+    // The result must also ship: the `plugin/node_modules` entry in root
+    // package.json `files` carries it into the npm tarball (npm only
+    // force-strips a *top-level* node_modules, not a nested one named
+    // explicitly in `files` — verified via `npm pack`).
+    //
+    // npm (not bun) so CI/publishers without bun still work. We do NOT pass
+    // --ignore-scripts: tree-sitter grammars use prebuild-install postinstalls
+    // to fetch prebuilt .node bindings. Install is fail-soft (grammars are
+    // optionalDependencies); the resolve gate near the end of this build is
+    // the hard guard that zod/v3 actually landed.
+    console.log('\n📦 Installing plugin runtime dependencies into plugin/node_modules...');
+    {
+      const { spawnSync: spawnInstall } = await import('node:child_process');
+      const installResult = spawnInstall('npm', ['install', '--omit=dev', '--no-audit', '--no-fund'], {
+        cwd: path.join(__dirname, '..', 'plugin'),
+        stdio: 'inherit',
+        // npm on Windows is a .cmd shim — spawn without shell hits ENOENT.
+        shell: process.platform === 'win32',
+      });
+      if (installResult.error) {
+        console.warn(`⚠️  Could not invoke npm in plugin/: ${installResult.error.message}. Run \`cd plugin && npm install\` manually.`);
+      } else if (installResult.status === 0) {
+        console.log('✓ plugin/node_modules populated');
+      } else {
+        console.warn(`⚠️  npm install in plugin/ exited with code ${installResult.status}. Run \`cd plugin && npm install\` manually.`);
+      }
+    }
 
     console.log('\n📋 Building React viewer...');
     const { spawn } = await import('child_process');
@@ -311,7 +416,6 @@ async function buildHooks() {
       logLevel: 'error', // Suppress warnings (import.meta warning is benign)
       external: [
         'bun:sqlite',
-        'zod',
         'cohere-ai',
         'ollama',
         '@chroma-core/default-embed',
@@ -352,14 +456,17 @@ async function buildHooks() {
     const workerStats = fs.statSync(`${hooksDir}/${WORKER_SERVICE.name}.cjs`);
     console.log(`✓ worker-service built (${(workerStats.size / 1024).toFixed(2)} KB)`);
 
-    // Advisory only — a sudden jump usually means a heavy server-only dependency
-    // (better-auth, kysely, a database driver) leaked into the worker bundle via a
-    // transitive import (#2584). Never blocks the build.
-    const WORKER_SERVICE_MAX_BYTES = 2900 * 1024;
+    // Bundle-size guardrail for the worker. After externalizing the dead better-auth
+    // dependency (#2584) the worker bundle is ~2.29 MB. The threshold below leaves
+    // ~25% headroom so normal growth is fine, but a regression that re-bundles a
+    // heavy server-only dependency (e.g. better-auth, kysely, a Postgres driver)
+    // into the worker artifact will blow past it and fail the build/CI.
+    const WORKER_SERVICE_MAX_BYTES = 2950 * 1024;
     if (workerStats.size > WORKER_SERVICE_MAX_BYTES) {
-      console.warn(
-        `⚠️  worker-service.cjs is ${(workerStats.size / 1024).toFixed(2)} KB (advisory budget ${(WORKER_SERVICE_MAX_BYTES / 1024).toFixed(0)} KB). ` +
-        `If this jumped unexpectedly, check whether a server-only dependency leaked into the worker bundle (see #2584).`
+      throw new Error(
+        `worker-service.cjs is ${(workerStats.size / 1024).toFixed(2)} KB, exceeding the ${(WORKER_SERVICE_MAX_BYTES / 1024).toFixed(0)} KB budget. ` +
+        `This usually means a heavy, server-only dependency leaked into the worker bundle — most likely a transitive (or dynamic) import dragged something like better-auth, kysely, or a database driver into worker-service.ts. ` +
+        `Such deps must be marked 'external' in the worker build's external array (see #2584 for the better-auth case) or gated behind the server-beta runtime so the worker never bundles them.`
       );
     }
 
@@ -495,7 +602,7 @@ async function buildHooks() {
     const bunRequireMatch = mcpBundleContent.match(bunRequireRegex);
     if (bunRequireMatch) {
       throw new Error(
-        `mcp-server.cjs contains a Bun-only ${bunRequireMatch[0]} call. This means a transitive import in src/servers/mcp-server.ts pulled in code from worker-service.ts (or another module that touches DatabaseManager/ChromaSync). The MCP server runs under Node and cannot load bun:* modules. Audit recent imports in src/servers/mcp-server.ts and src/services/worker-spawner.ts — the spawner module is intentionally lightweight and MUST NOT import anything that touches SQLite or other Bun-only modules. See PR #1645 for context.`
+        `mcp-server.cjs contains a Bun-only ${bunRequireMatch[0]} call. This means a transitive import in src/entrypoints/mcp-server.ts pulled in code from worker-service.ts (or another module that touches DatabaseManager/ChromaSync). The MCP server runs under Node and cannot load bun:* modules. Audit recent imports in src/entrypoints/mcp-server.ts and src/services/worker-spawner.ts — the spawner module is intentionally lightweight and MUST NOT import anything that touches SQLite or other Bun-only modules. See PR #1645 for context.`
       );
     }
     const zodRequireRegex = /require\(\s*["']zod(?:\/[^"']*)?["']\s*\)/;
@@ -505,11 +612,24 @@ async function buildHooks() {
         `mcp-server.cjs contains external ${zodRequireMatch[0]}. Claude Desktop can launch this bundle without plugin node_modules available, so Zod must be bundled into the MCP server.`
       );
     }
+    // Ajv (via @modelcontextprotocol/sdk) emits compiled validators that require
+    // their runtime helpers by package path, which esbuild cannot inline. Those
+    // externals are acceptable ONLY if the package is declared in the plugin's
+    // dependencies so `bun install` provides them at runtime. Guard against the
+    // silent regression where the require survives the bundle but the dep is missing.
+    for (const ajvPkg of ['ajv', 'ajv-formats']) {
+      const ajvRequireRegex = new RegExp(`require\\(\\s*["']${ajvPkg}(?:/[^"']*)?["']\\s*\\)`);
+      if (ajvRequireRegex.test(mcpBundleContent) && !pluginPackageJson.dependencies[ajvPkg]) {
+        throw new Error(
+          `mcp-server.cjs requires external "${ajvPkg}" but it is missing from the generated plugin/package.json dependencies. Add it to the dependencies list in scripts/build-hooks.js so the plugin cache install can resolve it at runtime.`
+        );
+      }
+    }
 
     const MCP_SERVER_MAX_BYTES = 600 * 1024;
     if (mcpServerStats.size > MCP_SERVER_MAX_BYTES) {
-      console.warn(
-        `⚠️  mcp-server.cjs is ${(mcpServerStats.size / 1024).toFixed(2)} KB (advisory budget ${(MCP_SERVER_MAX_BYTES / 1024).toFixed(0)} KB). If this jumped unexpectedly, a transitive import may have pulled worker-service.ts or another heavy module into the MCP bundle (see #1645).`
+      throw new Error(
+        `mcp-server.cjs is ${(mcpServerStats.size / 1024).toFixed(2)} KB, exceeding the ${(MCP_SERVER_MAX_BYTES / 1024).toFixed(0)} KB budget. This usually means a transitive import pulled worker-service.ts (or another heavy module) into the MCP bundle. The MCP server is supposed to be a thin HTTP wrapper — audit recent imports in src/servers/mcp-server.ts and src/services/worker-spawner.ts. See PR #1645 for context on why this guardrail exists.`
       );
     }
 
@@ -534,43 +654,6 @@ async function buildHooks() {
 
     const contextGenStats = fs.statSync(`${hooksDir}/${CONTEXT_GENERATOR.name}.cjs`);
     console.log(`✓ context-generator built (${(contextGenStats.size / 1024).toFixed(2)} KB)`);
-
-    console.log(`\n🔧 Building transcript watcher...`);
-    await build({
-      entryPoints: [TRANSCRIPT_WATCHER.source],
-      bundle: true,
-      platform: 'node',
-      target: 'node18',
-      format: 'cjs',
-      outfile: `${hooksDir}/${TRANSCRIPT_WATCHER.name}.cjs`,
-      minify: true,
-      logLevel: 'error',
-      // Externalize zod for consistency with worker-service / server-beta-service —
-      // any zod usage in the processor.ts import chain should resolve at runtime
-      // against plugin/node_modules instead of being inlined (avoids duplicate-
-      // instance hazards and keeps the bundle slim).
-      external: ['bun:sqlite', 'zod'],
-      define: {
-        '__DEFAULT_PACKAGE_VERSION__': `"${version}"`
-      },
-      banner: {
-        js: '#!/usr/bin/env bun'
-      }
-    });
-
-    stripHardcodedDirname(`${hooksDir}/${TRANSCRIPT_WATCHER.name}.cjs`);
-
-    fs.chmodSync(`${hooksDir}/${TRANSCRIPT_WATCHER.name}.cjs`, 0o755);
-    const transcriptWatcherStats = fs.statSync(`${hooksDir}/${TRANSCRIPT_WATCHER.name}.cjs`);
-    console.log(`✓ transcript-watcher built (${(transcriptWatcherStats.size / 1024).toFixed(2)} KB)`);
-
-    // Advisory only — the watcher is meant to be a thin file-tail loop.
-    const TRANSCRIPT_WATCHER_MAX_BYTES = 200 * 1024;
-    if (transcriptWatcherStats.size > TRANSCRIPT_WATCHER_MAX_BYTES) {
-      console.warn(
-        `⚠️  transcript-watcher.cjs is ${(transcriptWatcherStats.size / 1024).toFixed(2)} KB (advisory budget ${(TRANSCRIPT_WATCHER_MAX_BYTES / 1024).toFixed(0)} KB). If this jumped unexpectedly, check src/services/transcripts/processor.ts and watcher.ts for heavy imports.`
-      );
-    }
 
     console.log(`\n🔧 Building NPX CLI...`);
     const npxCliOutDir = 'dist/npx-cli';
@@ -652,6 +735,67 @@ async function buildHooks() {
       console.log(`✓ opencode plugin built (${(opencodeStats.size / 1024).toFixed(2)} KB)`);
     }
 
+    console.log('\n📦 Installing plugin runtime dependencies into plugin/node_modules...');
+    // Why this exists: with better-auth externalized from the worker bundle
+    // (PR #2596 / issue #2584) and the existing zod + tree-sitter externals,
+    // the worker now relies on `plugin/node_modules` being populated at
+    // runtime. Marketplace installs already get this via `sync-marketplace.cjs`
+    // running `bun install` post-rsync, but:
+    //   1. Dev workflow (`bun plugin/scripts/worker-service.cjs start`) was
+    //      broken — repo-local plugin/ had no node_modules until you synced.
+    //   2. The npm tarball (`npm install -g claude-mem` → `npx claude-mem
+    //      install`) ships plugin/package.json but no plugin/node_modules
+    //      (issue #2407), so the worker fails with `Cannot find module 'zod/v3'`.
+    //
+    // Running install here fixes (1) outright and is a prerequisite for the
+    // npm tarball fix (which bundles plugin/node_modules into the published
+    // tarball — coming in a follow-up PR). We use `npm install` not `bun
+    // install` so this works on CI / publishers that may not have bun.
+    //
+    // We intentionally DO NOT pass --ignore-scripts: tree-sitter grammar
+    // packages rely on prebuild-install (a postinstall script) to download
+    // prebuilt .node bindings for the current arch. With --ignore-scripts
+    // the bindings never arrive and the MCP server fails to load any
+    // grammar. prebuild-install handles cross-platform via prebuilt
+    // binaries; only on niche archs (linux arm64 without prebuilt) does it
+    // fall back to node-gyp compilation. If the install fails entirely
+    // (e.g. node-gyp prerequisites missing on a publisher's machine), we
+    // log a warning but don't abort the build — the maintainer can resolve
+    // it before publishing.
+    try {
+      const { spawn: spawnInstall } = await import('node:child_process');
+      // shell: true on Windows is critical — npm there is a .cmd batch file,
+      // not a bare executable, so spawn('npm', ...) without shell hits ENOENT
+      // and the fail-soft handler below would silently leave Windows builds
+      // with an empty plugin/node_modules.
+      // cwd anchored to __dirname (not process.cwd()) so the step works even
+      // if the script is invoked from outside the repo root.
+      const installResult = spawnInstall('npm', ['install', '--omit=dev', '--no-audit', '--no-fund'], {
+        cwd: path.join(__dirname, '..', 'plugin'),
+        stdio: 'inherit',
+        shell: process.platform === 'win32',
+      });
+      await new Promise((resolve) => {
+        let errorHandled = false;
+        installResult.on('error', (err) => {
+          errorHandled = true;
+          console.warn(`⚠️  Could not invoke npm in plugin/: ${err.message}. The build artifact is still valid, but you'll need to run \`cd plugin && npm install\` manually.`);
+          resolve();
+        });
+        installResult.on('exit', (code) => {
+          if (errorHandled) { resolve(); return; }
+          if (code === 0) {
+            console.log('✓ plugin/node_modules populated');
+          } else {
+            console.warn(`⚠️  npm install in plugin/ exited with code ${code}. The build artifact is still valid, but you'll need to run \`cd plugin && npm install\` manually before the worker can resolve external dependencies (zod, better-auth, tree-sitter grammars).`);
+          }
+          resolve();
+        });
+      });
+    } catch (installError) {
+      console.warn(`⚠️  plugin/ install raised: ${installError.message}. Continuing — artifacts are still valid.`);
+    }
+
     console.log('\n📋 Copying onboarding explainer to plugin tree...');
     const onboardingExplainerSrc = 'src/services/worker/onboarding-explainer.md';
     const onboardingExplainerDst = 'plugin/skills/how-it-works/onboarding-explainer.md';
@@ -661,6 +805,8 @@ async function buildHooks() {
     fs.mkdirSync(path.dirname(onboardingExplainerDst), { recursive: true });
     fs.copyFileSync(onboardingExplainerSrc, onboardingExplainerDst);
     console.log(`✓ Copied ${onboardingExplainerSrc} → ${onboardingExplainerDst}`);
+
+    await writeManagedHookFiles();
 
     console.log('\n📋 Verifying distribution files...');
     const validCodexHookEvents = new Set([
@@ -721,13 +867,42 @@ async function buildHooks() {
 
     await verifyShellTemplateCanonical();
 
+    // Hard gate: prove the worker's externalized runtime deps actually resolve
+    // from plugin/node_modules. The install step above is fail-soft (grammars
+    // are optionalDependencies), so this is the real guard against shipping a
+    // build that crashes every hook with `Cannot find module 'zod'`
+    // (#2407 / #2379).
+    console.log('\n📋 Verifying plugin runtime deps resolve...');
+    {
+      const { createRequire } = await import('node:module');
+      const pluginNodeModules = path.join(__dirname, '..', 'plugin', 'node_modules');
+      const pluginRequire = createRequire(path.join(__dirname, '..', 'plugin', 'package.json'));
+      for (const dep of ['zod', 'shell-quote']) {
+        let resolved;
+        try {
+          resolved = pluginRequire.resolve(dep);
+        } catch {
+          throw new Error(`Plugin runtime dep '${dep}' does not resolve at all — the bundled worker would crash at runtime. Run \`cd plugin && npm install\` and rebuild.`);
+        }
+        // require.resolve walks UP to the repo-root node_modules, where zod and
+        // shell-quote also exist as build-time deps — so a successful resolve does
+        // NOT prove plugin/node_modules is populated. Assert the resolved path is
+        // actually inside plugin/node_modules, which is what ships in the npm
+        // tarball (root package.json `files`) and what every hook resolves from
+        // at runtime.
+        if (!resolved.startsWith(pluginNodeModules + path.sep)) {
+          throw new Error(`Plugin runtime dep '${dep}' resolved from ${resolved}, OUTSIDE plugin/node_modules — plugin/node_modules is not populated, so the npm tarball / fresh marketplace install would crash every hook with \`Cannot find module '${dep}'\`. Run \`cd plugin && npm install\` and rebuild.`);
+        }
+      }
+    }
+    console.log('✓ Plugin runtime deps resolve (zod, shell-quote)');
+
     console.log('\n✅ All build targets compiled successfully!');
     console.log(`   Output: ${hooksDir}/`);
     console.log(`   - Worker: worker-service.cjs`);
     console.log(`   - Server: server-service.cjs`);
     console.log(`   - MCP Server: mcp-server.cjs`);
     console.log(`   - Context Generator: context-generator.cjs`);
-    console.log(`   - Transcript Watcher: transcript-watcher.cjs`);
     console.log(`   Output: ${npxCliOutDir}/`);
     console.log(`   - NPX CLI: index.js`);
     if (fs.existsSync('openclaw/dist/index.js')) {

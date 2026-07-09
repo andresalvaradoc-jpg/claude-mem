@@ -4,12 +4,20 @@ import { z } from 'zod';
 import { ingestObservation } from '../shared.js';
 import { validateBody } from '../middleware/validateBody.js';
 import { logger } from '../../../../utils/logger.js';
-import { stripMemoryTags, isInternalProtocolPayload } from '../../../../utils/tag-stripping.js';
+import { stripMemoryTagsFromPrompt, isInternalProtocolPayload, isInternalSystemPrompt } from '../../../../utils/tag-stripping.js';
 import { SessionManager } from '../../SessionManager.js';
 import { DatabaseManager } from '../../DatabaseManager.js';
-import { ClaudeProvider } from '../../ClaudeProvider.js';
+import { ClaudeProvider, isDeepseekSelected, isDeepseekAvailable } from '../../ClaudeProvider.js';
 import { GeminiProvider, isGeminiSelected, isGeminiAvailable } from '../../GeminiProvider.js';
+import {
+  AGY_CLI_UNAVAILABLE_MESSAGE,
+  AgyCliProvider,
+  isAgyCliSelected,
+  isAgyCliAvailable,
+} from '../../AgyCliProvider.js';
 import { OpenRouterProvider, isOpenRouterSelected, isOpenRouterAvailable } from '../../OpenRouterProvider.js';
+import { KiroProvider, isKiroSelected, isKiroAvailable } from '../../KiroProvider.js';
+import { CodexProvider, isCodexSelected } from '../../CodexProvider.js';
 import type { WorkerService } from '../../../worker-service.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { SessionEventBroadcaster } from '../../events/SessionEventBroadcaster.js';
@@ -34,22 +42,41 @@ import { classifyClaudeError } from '../../ClaudeProvider.js';
 
 const MAX_USER_PROMPT_BYTES = 256 * 1024;
 
-/**
- * Collapse session.abortReason onto a closed telemetry enum. The raw value can
- * carry free text after a colon (e.g. 'quota:<provider message>') — never emit
- * it verbatim. Unknown or absent reasons map to 'none'.
- */
-function normalizeAbortReason(
-  reason: string | null | undefined
-): 'idle' | 'shutdown' | 'overflow' | 'restart_guard' | 'quota' | 'none' {
-  switch ((reason ?? '').split(':')[0]) {
-    case 'idle': return 'idle';
-    case 'shutdown': return 'shutdown';
-    case 'overflow': return 'overflow';
-    case 'restart-guard': return 'restart_guard';
-    case 'quota': return 'quota';
-    default: return 'none';
+// Prompt dedup: prevents duplicate UserPromptSubmit when both
+// Codex and Claude hooks fire for the same event.  Keys are
+// sessionId + first 100 chars + length (~150 bytes max), evicted
+// after 3 s.  At a single user's typing speed the map stays under
+// a handful of entries, so total memory is negligible.
+const recentPrompts = new Map<string, number>();
+const PROMPT_DEDUP_WINDOW_MS = 3000;
+const DEDUP_PREFIX_LEN = 100;
+
+function dedupKey(contentSessionId: string, prompt: string): string {
+  const prefix = prompt.length > DEDUP_PREFIX_LEN
+    ? prompt.slice(0, DEDUP_PREFIX_LEN)
+    : prompt;
+  return `${contentSessionId}:${prefix}:${prompt.length}`;
+}
+
+function isDuplicatePrompt(contentSessionId: string, prompt: string): boolean {
+  const now = Date.now();
+  const key = dedupKey(contentSessionId, prompt);
+  const lastSeen = recentPrompts.get(key);
+  if (lastSeen && (now - lastSeen) < PROMPT_DEDUP_WINDOW_MS) {
+    return true;
   }
+  recentPrompts.set(key, now);
+  if (recentPrompts.size > 100) {
+    for (const [k, v] of recentPrompts) {
+      if (now - v > PROMPT_DEDUP_WINDOW_MS) recentPrompts.delete(k);
+    }
+    // Safety valve: if nothing was old enough to evict, drop the oldest entry
+    if (recentPrompts.size > 100) {
+      const oldest = recentPrompts.keys().next().value;
+      if (oldest !== undefined) recentPrompts.delete(oldest);
+    }
+  }
+  return false;
 }
 
 export class SessionRoutes extends BaseRouteHandler {
@@ -59,6 +86,7 @@ export class SessionRoutes extends BaseRouteHandler {
     private sdkAgent: ClaudeProvider,
     private geminiAgent: GeminiProvider,
     private openRouterAgent: OpenRouterProvider,
+    private agyCliAgent: AgyCliProvider,
     private eventBroadcaster: SessionEventBroadcaster,
     private workerService: WorkerService,
     private completionHandler: SessionCompletionHandler,
@@ -66,16 +94,62 @@ export class SessionRoutes extends BaseRouteHandler {
     super();
   }
 
-  private getSelectedProvider(): 'claude' | 'gemini' | 'openrouter' {
+  private getActiveAgent(): ClaudeProvider | GeminiProvider | OpenRouterProvider | AgyCliProvider {
+    if (isOpenRouterSelected()) {
+      if (isOpenRouterAvailable()) {
+        logger.debug('SESSION', 'Using OpenRouter agent');
+        return this.openRouterAgent;
+      } else {
+        throw new Error('OpenRouter provider selected but no API key configured. Set CLAUDE_MEM_OPENROUTER_API_KEY in settings or OPENROUTER_API_KEY environment variable.');
+      }
+    }
+    if (isGeminiSelected()) {
+      if (isGeminiAvailable()) {
+        logger.debug('SESSION', 'Using Gemini agent');
+        return this.geminiAgent;
+      } else {
+        throw new Error('Gemini provider selected but no API key configured. Set CLAUDE_MEM_GEMINI_API_KEY in settings or GEMINI_API_KEY environment variable.');
+      }
+    }
+    if (isAgyCliSelected()) {
+      if (isAgyCliAvailable()) {
+        logger.debug('SESSION', 'Using Agy CLI agent');
+        return this.agyCliAgent;
+      }
+      throw new Error(AGY_CLI_UNAVAILABLE_MESSAGE);
+    }
+    return this.sdkAgent;
+  }
+
+  private getSelectedProvider(): 'claude' | 'gemini' | 'openrouter' | 'agy-cli' {
     if (isOpenRouterSelected() && isOpenRouterAvailable()) {
       return 'openrouter';
+    }
+    if (isAgyCliSelected()) {
+      if (!isAgyCliAvailable()) {
+        throw new Error(AGY_CLI_UNAVAILABLE_MESSAGE);
+      }
+      return 'agy-cli';
     }
     return (isGeminiSelected() && isGeminiAvailable()) ? 'gemini' : 'claude';
   }
 
   public async ensureGeneratorRunning(sessionDbId: number, source: string): Promise<void> {
+    // Check worker mode - client mode does NOT start generator
+    const workerMode = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_WORKER_MODE;
+    if (workerMode === 'client') {
+      logger.info('SESSION', `CLIENT_MODE | sessionDbId=${sessionDbId} | source=${source} | skipping generator start`, {
+        sessionDbId,
+        source,
+        workerMode
+      });
+      return;
+    }
+
     const session = this.sessionManager.getSession(sessionDbId);
     if (!session) return;
+
+    this.validateProviderConfig();
 
     const selectedProvider = this.getSelectedProvider();
 
@@ -135,7 +209,7 @@ export class SessionRoutes extends BaseRouteHandler {
 
   private async startGeneratorWithProvider(
     session: ReturnType<typeof this.sessionManager.getSession>,
-    provider: 'claude' | 'gemini' | 'openrouter',
+    provider: 'claude' | 'gemini' | 'openrouter' | 'agy-cli',
     source: string
   ): Promise<void> {
     if (!session) return;
@@ -147,8 +221,20 @@ export class SessionRoutes extends BaseRouteHandler {
       session.abortController = new AbortController();
     }
 
-    const agent = provider === 'openrouter' ? this.openRouterAgent : (provider === 'gemini' ? this.geminiAgent : this.sdkAgent);
-    const agentName = provider === 'openrouter' ? 'OpenRouter' : (provider === 'gemini' ? 'Gemini' : 'Claude SDK');
+    const agent = provider === 'openrouter'
+      ? this.openRouterAgent
+      : provider === 'agy-cli'
+        ? this.agyCliAgent
+        : provider === 'gemini'
+          ? this.geminiAgent
+          : this.sdkAgent;
+    const agentName = provider === 'openrouter'
+      ? 'OpenRouter'
+      : provider === 'agy-cli'
+        ? 'Agy CLI'
+        : provider === 'gemini'
+          ? 'Gemini'
+          : 'Claude SDK';
 
     const actualQueueDepth = this.sessionManager.getMessageBuffer().getPendingCount(session.sessionDbId);
 
@@ -275,6 +361,12 @@ export class SessionRoutes extends BaseRouteHandler {
       validateBody(SessionRoutes.summarizeByClaudeIdSchema),
       this.handleSummarizeByClaudeId.bind(this)
     );
+    app.get('/api/sessions/status', this.handleStatusByClaudeId.bind(this));
+    app.post(
+      '/api/sessions/backdate',
+      validateBody(SessionRoutes.backdateByClaudeIdSchema),
+      this.handleBackdateByClaudeId.bind(this)
+    );
   }
 
   private static readonly sessionInitByClaudeIdSchema = z.object({
@@ -303,6 +395,11 @@ export class SessionRoutes extends BaseRouteHandler {
     last_assistant_message: z.string().optional(),
     agentId: z.string().optional(),
     platformSource: z.string().optional(),
+  }).passthrough();
+
+  private static readonly backdateByClaudeIdSchema = z.object({
+    contentSessionId: z.string().min(1),
+    timestampEpoch: z.number(),
   }).passthrough();
 
   private handleObservationsByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
@@ -371,7 +468,9 @@ export class SessionRoutes extends BaseRouteHandler {
     }
 
     const cleanedLastAssistantMessage = last_assistant_message
-      ? stripMemoryTags(String(last_assistant_message))
+      ? stripMemoryTagsFromPrompt(
+          redactSensitive(String(last_assistant_message), getRedactionConfig()).redacted,
+        )
       : last_assistant_message;
     await this.sessionManager.queueSummarize(sessionDbId, cleanedLastAssistantMessage);
 
@@ -382,6 +481,67 @@ export class SessionRoutes extends BaseRouteHandler {
     res.json({ status: 'queued' });
   });
 
+  // Authoritatively set the date of a session's stored observations. The
+  // native-memory migration uses this to date imported notes by their source
+  // file's mtime after the worker has compressed+stored them — the enqueue-time
+  // hint is unreliable because the agent's idle turns reset the pending
+  // timestamp before the observation is emitted.
+  private handleBackdateByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
+    const { contentSessionId, timestampEpoch } = req.body;
+
+    const store = this.dbManager.getSessionStore();
+    const sessionDbId = store.createSDKSession(contentSessionId, '', '');
+    const memorySessionId = store.getSessionById(sessionDbId)?.memory_session_id ?? null;
+
+    if (!memorySessionId) {
+      res.json({ updated: 0, reason: 'no_memory_session' });
+      return;
+    }
+
+    const updated = store.backdateObservationsForSession(memorySessionId, timestampEpoch);
+    res.json({ updated });
+  });
+
+  private handleStatusByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
+    const contentSessionId = req.query.contentSessionId as string;
+
+    if (!contentSessionId) {
+      return this.badRequest(res, 'Missing contentSessionId query parameter');
+    }
+
+    const store = this.dbManager.getSessionStore();
+    const sessionDbId = store.createSDKSession(contentSessionId, '', '');
+    const session = this.sessionManager.getSession(sessionDbId);
+
+    // Count observations actually persisted for this session, straight from the
+    // DB so it's accurate even after the in-RAM session has been reaped. Callers
+    // (e.g. the native-memory migration) use this to confirm work truly landed
+    // before acting — queueLength reaching 0 alone can be a false positive when
+    // the agent returns an idle/non-XML response and the batch is dropped.
+    const memorySessionId = store.getSessionById(sessionDbId)?.memory_session_id ?? null;
+    const storedObservations = memorySessionId
+      ? store.getObservationsForSession(memorySessionId).length
+      : 0;
+
+    if (!session) {
+      res.json({ status: 'not_found', queueLength: 0, storedObservations });
+      return;
+    }
+
+    const store = this.dbManager.getSessionStore();
+    const sessionDbId = store.createSDKSession(contentSessionId, '', '', undefined, platformSource);
+    const promptNumber = store.getPromptNumberFromUserPrompts(contentSessionId, sessionDbId);
+
+    res.json({
+      status: 'active',
+      sessionDbId,
+      queueLength,
+      storedObservations,
+      summaryStored: session.lastSummaryStored ?? null,
+      uptime: getUptimeSeconds(session.startTime)
+    });
+  });
+
   private handleSessionInitByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const { contentSessionId } = req.body;
 
@@ -390,8 +550,8 @@ export class SessionRoutes extends BaseRouteHandler {
     const platformSource = this.getPlatformSourceFromRequest(req);
     const customTitle = req.body.customTitle || undefined;
 
-    if (rawPrompt && isInternalProtocolPayload(rawPrompt)) {
-      logger.debug('HTTP', 'session-init: skipping internal protocol payload before session creation', { contentSessionId });
+    if (rawPrompt && (isInternalProtocolPayload(rawPrompt) || isInternalSystemPrompt(rawPrompt))) {
+      logger.debug('HTTP', 'session-init: skipping internal protocol or system payload before session creation', { contentSessionId });
       res.json({ skipped: true, reason: 'internal_protocol' });
       return;
     }
@@ -441,7 +601,9 @@ export class SessionRoutes extends BaseRouteHandler {
       logger.debug('HTTP', `[ALIGNMENT] New Session | contentSessionId=${contentSessionId} | prompt#=${promptNumber} | memorySessionId will be captured on first SDK response`);
     }
 
-    const cleanedPrompt = stripMemoryTags(prompt);
+    const cleanedPrompt = stripMemoryTagsFromPrompt(
+      redactSensitive(prompt, getRedactionConfig()).redacted,
+    );
 
     if (!cleanedPrompt || cleanedPrompt.trim() === '') {
       logger.debug('HOOK', 'Session init - prompt entirely private', {
@@ -459,33 +621,19 @@ export class SessionRoutes extends BaseRouteHandler {
       return;
     }
 
-    const duplicatePrompt = store.findRecentDuplicateUserPrompt(
-      contentSessionId,
-      cleanedPrompt,
-      USER_PROMPT_DEDUPE_WINDOW_MS,
-      sessionDbId
-    );
-
-    if (duplicatePrompt) {
-      const contextInjected = this.sessionManager.getSession(sessionDbId) !== undefined;
-      logger.debug('SESSION', 'Duplicate user prompt skipped', {
-        sessionId: sessionDbId,
-        promptNumber: duplicatePrompt.prompt_number,
-        duplicatePromptId: duplicatePrompt.id,
-        contextInjected
-      });
-
-      res.json({
-        sessionDbId,
-        promptNumber: duplicatePrompt.prompt_number,
-        skipped: true,
-        reason: 'duplicate',
-        contextInjected
-      });
+    // Skip duplicate prompts (Codex + Claude Code double-hook guard)
+    if (isDuplicatePrompt(contentSessionId, cleanedPrompt)) {
+      logger.debug('HTTP', 'session-init: skipping duplicate prompt within dedup window', { contentSessionId, promptNumber });
+      res.json({ sessionDbId, promptNumber, skipped: true, reason: 'duplicate' });
       return;
     }
 
-    store.saveUserPrompt(contentSessionId, promptNumber, cleanedPrompt, sessionDbId);
+    store.saveUserPrompt(contentSessionId, promptNumber, cleanedPrompt);
+
+    // Fire-and-forget cloud sync nudge, beside the write itself so every
+    // saved prompt nudges — including cursor sessions, which skip the
+    // non-cursor branch below entirely.
+    this.dbManager.getCloudSync()?.notify();
 
     const contextInjected = this.sessionManager.getSession(sessionDbId) !== undefined;
 
@@ -562,6 +710,14 @@ export class SessionRoutes extends BaseRouteHandler {
 
   private async applyTierRouting(session: NonNullable<ReturnType<typeof this.sessionManager.getSession>>): Promise<void> {
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+
+    // Skip tier routing for DeepSeek — its endpoint doesn't understand
+    // Claude model aliases like "haiku"/"sonnet"/"opus"
+    if (isDeepseekSelected()) {
+      session.modelOverride = undefined;
+      return;
+    }
+
     if (settings.CLAUDE_MEM_TIER_ROUTING_ENABLED === 'false') {
       session.modelOverride = undefined;
       return;
@@ -576,7 +732,7 @@ export class SessionRoutes extends BaseRouteHandler {
       return;
     }
 
-    const hasSummarize = pending.some(m => m.message_type === 'summarize');
+    const hasSummarize = pending.some(m => m.message_type === 'summarize' || m.message_type === 'pre-compact');
     const allSimple = pending.every(m =>
       m.message_type === 'observation' && m.tool_name && SessionRoutes.SIMPLE_TOOLS.has(m.tool_name)
     );

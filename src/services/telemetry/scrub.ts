@@ -81,15 +81,16 @@ export const ALLOWED_PROPERTY_KEYS: Set<string> = new Set([
   'days_since_last_obs',
   // search_performed retrieval quality — result_count is an integer,
   // chroma_available a boolean, fallback_reason one of OUR enum values
-  // (none | chroma_connection | chroma_error | chroma_not_initialized).
+  // (none | chroma_connection | chroma_error | chroma_not_initialized | chroma_zero_results).
   // Never the query, never an error message.
   'result_count',
   'chroma_available',
   'fallback_reason',
   // session_compressed trust signals — booleans, counters, and our own
-  // closed enums (invalid_output_class: xml | idle | prose, where 'xml' means
-  // XML-shaped output that still failed to parse; abort_reason:
-  // idle | shutdown | overflow | restart_guard | quota | none).
+  // closed enums (invalid_output_class: xml | idle | prose | poisoned, where
+  // 'xml' means XML-shaped output that still failed to parse; abort_reason:
+  // idle | shutdown | overflow | context_bound | restart_guard | quota |
+  // poisoned | none).
   // Never model output, never raw abort strings.
   'invalid_output_class',
   'consecutive_invalid_outputs',

@@ -1,9 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { TableNameRow } from '../../types/database.js';
-import { DATA_DIR, DB_PATH, ensureDir } from '../../shared/paths.js';
+import { resolveDbPath } from '../../shared/paths.js';
 import { logger } from '../../utils/logger.js';
 import { isDirectChild } from '../../shared/path-utils.js';
-import { AppError } from '../server/ErrorHandler.js';
+import { AppError } from '../../shared/http/ErrorHandler.js';
 import {
   ObservationSearchResult,
   SessionSummarySearchResult,
@@ -13,21 +13,22 @@ import {
   DateRange,
   ObservationRow
 } from './types.js';
-import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource } from '../../shared/platform-source.js';
-import { applySqliteConnectionPragmas } from './connection.js';
+import { applySqliteBusyTimeout, ensureDatabaseParentDir } from './connection.js';
 
 export class SessionSearch {
   private db: Database;
 
   private static readonly MISSING_SEARCH_INPUT_MESSAGE = 'Either query or filters required for search';
 
-  constructor(dbPathOrDb: string | Database = DB_PATH) {
+  constructor(dbPathOrDb: string | Database = resolveDbPath()) {
     if (dbPathOrDb instanceof Database) {
       this.db = dbPathOrDb;
+      applySqliteBusyTimeout(this.db);
     } else {
-      ensureDir(DATA_DIR);
+      ensureDatabaseParentDir(dbPathOrDb);
       this.db = new Database(dbPathOrDb);
     }
+    applySqliteBusyTimeout(this.db);
 
     applySqliteConnectionPragmas(this.db);
 
@@ -260,6 +261,7 @@ export class SessionSearch {
         SELECT o.*, o.discovery_tokens
         FROM observations o
         WHERE ${filterClause}
+          AND ${NOT_DISMISSED_SQL}
         ${orderClause}
         LIMIT ? OFFSET ?
       `;
@@ -278,6 +280,7 @@ export class SessionSearch {
         JOIN observations_fts ON observations_fts.rowid = o.id
         WHERE observations_fts MATCH ?
         ${filterClause ? 'AND ' + filterClause : ''}
+          AND ${NOT_DISMISSED_SQL}
         ${orderClause}
         LIMIT ? OFFSET ?
       `;
@@ -375,6 +378,7 @@ export class SessionSearch {
       SELECT o.*, o.discovery_tokens
       FROM observations o
       WHERE ${filterClause}
+        AND ${NOT_DISMISSED_SQL}
       ${orderClause}
       LIMIT ? OFFSET ?
     `;
@@ -435,6 +439,7 @@ export class SessionSearch {
       SELECT o.*, o.discovery_tokens
       FROM observations o
       WHERE ${filterClause}
+        AND ${NOT_DISMISSED_SQL}
       ${orderClause}
       LIMIT ? OFFSET ?
     `;
@@ -518,6 +523,7 @@ export class SessionSearch {
       SELECT o.*, o.discovery_tokens
       FROM observations o
       WHERE ${filterClause}
+        AND ${NOT_DISMISSED_SQL}
       ${orderClause}
       LIMIT ? OFFSET ?
     `;

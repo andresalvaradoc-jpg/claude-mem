@@ -46,6 +46,7 @@ const LANG_MAP: Record<string, string> = {
   ".java": "java",
   ".c": "c",
   ".h": "c",
+  ".cs": "csharp",
   ".cpp": "cpp",
   ".cc": "cpp",
   ".cxx": "cpp",
@@ -89,6 +90,7 @@ const GRAMMAR_PACKAGES: Record<string, string> = {
   java: "tree-sitter-java",
   c: "tree-sitter-c",
   cpp: "tree-sitter-cpp",
+  csharp: "tree-sitter-c-sharp",
   kotlin: "tree-sitter-kotlin",
   swift: "tree-sitter-swift",
   php: "tree-sitter-php/php",
@@ -135,6 +137,17 @@ function resolveGrammarPath(language: string): string | null {
 }
 
 const QUERIES: Record<string, string> = {
+  csharp: `
+(class_declaration name: (identifier) @name) @cls
+(interface_declaration name: (identifier) @name) @iface
+(struct_declaration name: (identifier) @name) @struct_def
+(enum_declaration name: (identifier) @name) @enm
+(record_declaration name: (identifier) @name) @cls
+(method_declaration name: (identifier) @name) @method
+(constructor_declaration name: (identifier) @name) @method
+(property_declaration name: (identifier) @name) @prop
+(using_directive) @imp
+`,
   jsts: `
 (function_declaration name: (identifier) @name) @func
 (lexical_declaration (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)])) @const_func
@@ -318,6 +331,7 @@ function getQueryKey(language: string): string {
     case "rust": return "rust";
     case "ruby": return "ruby";
     case "java": return "java";
+    case "csharp": return "csharp";
     case "kotlin": return "kotlin";
     case "swift": return "swift";
     case "php": return "php";
@@ -353,23 +367,58 @@ function getQueryFile(queryKey: string): string {
 }
 
 let cachedBinPath: string | null = null;
+type TreeSitterBinDeps = {
+  platform: NodeJS.Platform;
+  fileExists: typeof existsSync;
+  resolvePackageJson: (id: string) => string;
+};
 
-function getTreeSitterBin(): string {
+const treeSitterBinDeps: TreeSitterBinDeps = {
+  platform: process.platform,
+  fileExists: existsSync,
+  resolvePackageJson: (id: string) => _require.resolve(id),
+};
+
+export function resetTreeSitterBinCacheForTests(): void {
+  cachedBinPath = null;
+}
+
+export function setTreeSitterBinDepsForTests(
+  overrides?: Partial<TreeSitterBinDeps>,
+): void {
+  treeSitterBinDeps.platform = overrides?.platform ?? process.platform;
+  treeSitterBinDeps.fileExists = overrides?.fileExists ?? existsSync;
+  treeSitterBinDeps.resolvePackageJson = overrides?.resolvePackageJson ?? ((id: string) => _require.resolve(id));
+}
+
+export function getTreeSitterBin(): string {
   if (cachedBinPath) return cachedBinPath;
 
+  let pkgPath: string;
   try {
-    const pkgPath = _require.resolve("tree-sitter-cli/package.json");
-    const binPath = join(dirname(pkgPath), "tree-sitter");
-    if (existsSync(binPath)) {
-      cachedBinPath = binPath;
-      return binPath;
+    const pkgPath = treeSitterBinDeps.resolvePackageJson("tree-sitter-cli/package.json");
+    const candidateNames = treeSitterBinDeps.platform === "win32"
+      ? ["tree-sitter.exe", "tree-sitter"]
+      : ["tree-sitter"];
+
+    for (const candidateName of candidateNames) {
+      const binPath = join(dirname(pkgPath), candidateName);
+      if (treeSitterBinDeps.fileExists(binPath)) {
+        cachedBinPath = binPath;
+        return binPath;
+      }
     }
-  } catch {
-    // [ANTI-PATTERN IGNORED]: tree-sitter-cli not in node_modules is expected; falls back to PATH
   }
 
   cachedBinPath = "tree-sitter";
   return cachedBinPath;
+}
+
+function getTreeSitterCacheDir(): string {
+  if (!treeSitterCacheDir) {
+    treeSitterCacheDir = mkdtempSync(join(tmpdir(), "claude-mem-tree-sitter-cache-"));
+  }
+  return treeSitterCacheDir;
 }
 
 interface RawCapture {
@@ -399,7 +448,15 @@ function runBatchQuery(queryFile: string, sourceFiles: string[], grammarPath: st
 
   let output: string;
   try {
-    output = execFileSync(bin, execArgs, { encoding: "utf-8", timeout: 30000, stdio: ["pipe", "pipe", "pipe"] });
+    output = execFileSync(bin, execArgs, {
+      encoding: "utf-8",
+      timeout: 30000,
+      stdio: ["pipe", "pipe", "pipe"],
+      // `tree-sitter query -p` compiles grammars and writes lock/library files
+      // below XDG_CACHE_HOME. Agent sandboxes commonly make the user's home
+      // read-only, so use a process-local writable cache instead.
+      env: { ...process.env, XDG_CACHE_HOME: getTreeSitterCacheDir() },
+    });
   } catch (error) {
     logger.debug('WORKER', `tree-sitter query failed for ${sourceFiles.length} file(s)`, undefined, error instanceof Error ? error : undefined);
     return new Map();
@@ -455,6 +512,7 @@ const KIND_MAP: Record<string, CodeSymbol["kind"]> = {
   const_func: "function",
   cls: "class",
   method: "method",
+  prop: "property",
   iface: "interface",
   tdef: "type",
   enm: "enum",

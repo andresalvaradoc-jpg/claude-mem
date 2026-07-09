@@ -8,9 +8,13 @@ import { PassThrough } from 'node:stream';
 import * as realSettingsDefaultsManager from '../../../src/shared/SettingsDefaultsManager.js';
 import * as realPaths from '../../../src/shared/paths.js';
 import * as realLogger from '../../../src/utils/logger.js';
+import * as realSupervisor from '../../../src/supervisor/index.js';
+import * as realEnvSanitizer from '../../../src/supervisor/env-sanitizer.js';
 const realSettingsSnapshot = { ...realSettingsDefaultsManager };
 const realPathsSnapshot = { ...realPaths };
 const realLoggerSnapshot = { ...realLogger };
+const realSupervisorSnapshot = { ...realSupervisor };
+const realEnvSanitizerSnapshot = { ...realEnvSanitizer };
 const realChildProcess = require('node:child_process');
 
 let currentSettings: Record<string, string> = {};
@@ -84,13 +88,34 @@ mock.module('../../../src/utils/logger.js', () => ({
   },
 }));
 
+mock.module('../../../src/supervisor/index.js', () => ({
+  getSupervisor: () => ({
+    assertCanSpawn: () => {},
+    registerProcess: () => {},
+    unregisterProcess: () => {},
+  }),
+}));
+
+mock.module('../../../src/supervisor/env-sanitizer.js', () => ({
+  sanitizeEnv: (env: NodeJS.ProcessEnv) => env,
+}));
+
 mock.module('child_process', () => {
   const original = require('node:child_process');
   return {
     ...original,
-    spawn: () => {
-      const child = new FakeChildProcess();
-      queueMicrotask(() => child.finish(0));
+    execFile: (
+      _cmd: string,
+      _args: string[],
+      _opts: unknown,
+      cb: (err: Error | null, result: { stdout: string; stderr: string }) => void
+    ) => {
+      cb(null, { stdout: '', stderr: '' });
+    },
+    spawn: (_command: string, _args: string[]) => {
+      const { EventEmitter } = require('node:events');
+      const child = Object.assign(new EventEmitter(), { pid: 42, stdout: null, stderr: null, unref: () => {} });
+      Promise.resolve().then(() => child.emit('close', 0));
       return child;
     },
     execSync: () => '',
@@ -104,13 +129,15 @@ afterAll(() => {
   mock.module('../../../src/shared/SettingsDefaultsManager.js', () => realSettingsSnapshot);
   mock.module('../../../src/shared/paths.js', () => realPathsSnapshot);
   mock.module('../../../src/utils/logger.js', () => realLoggerSnapshot);
+  mock.module('../../../src/supervisor/index.js', () => realSupervisorSnapshot);
+  mock.module('../../../src/supervisor/env-sanitizer.js', () => realEnvSanitizerSnapshot);
   mock.module('child_process', () => realChildProcess);
 });
 
 function expectLauncherPrefixBeforeMode(args: string[], mode: 'http' | 'persistent') {
   const fromIdx = args.indexOf('--from');
   expect(fromIdx).toBeGreaterThan(-1);
-  expect(args[fromIdx + 1]).toBe('chroma-mcp==0.2.6');
+  expect(args[fromIdx + 1]).toBe('chroma-mcp@0.2.6');
   expect(args[fromIdx + 2]).toBe('chroma-mcp');
   expect(args[fromIdx + 3]).toBe('--client-type');
   expect(args[fromIdx + 4]).toBe(mode);

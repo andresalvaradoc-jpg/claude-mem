@@ -37,6 +37,10 @@ src/ui/viewer.html
 
 plugin/.cli-installed
 
+# Transient lock from bun-runner's runtime self-heal (created/removed in-process;
+# only persists if a holder crashes mid-install — must never be committed).
+plugin/.claude-mem-heal.lock
+
 plugin/scripts/claude-mem
 
 CONTRIB_NOTES.md
@@ -49,3 +53,10 @@ docker/install-test/
 
 # Local session report artifacts (not part of distribution)
 reports/
+
+# Plugin build artifacts (excluded from tracking)
+plugin/ui/viewer-bundle.js
+plugin/scripts/mcp-server.cjs
+.claude-plugin/plugin.json
+.codex-plugin/plugin.json
+plugin/package.json

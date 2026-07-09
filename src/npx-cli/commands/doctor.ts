@@ -25,10 +25,15 @@ interface CheckResult {
 
 function probeVersion(bin: 'bun' | 'uv'): string | null {
   try {
-    return bin === 'bun' ? getBunVersion() : getUvVersion();
-  } catch (error) {
-    const err = error instanceof Error ? error : new Error(String(error));
-    console.warn(`[doctor] Failed to probe \`${bin} --version\`:`, err);
+    const [probeExe, probeArgs] = IS_WINDOWS
+      ? (['cmd.exe', ['/d', '/c', bin, '--version']] as const)
+      : ([bin, ['--version']] as const);
+    const result = spawnSync(probeExe, probeArgs, {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return result.status === 0 ? result.stdout.trim() : null;
+  } catch {
     return null;
   }
 }
@@ -63,6 +68,20 @@ export async function runDoctorCommand(): Promise<void> {
     name: 'uv (vector search)',
     status: uvVersion ? 'ok' : 'warn',
     detail: uvVersion ? uvVersion : 'not found — vector/semantic search disabled until installed',
+    required: false,
+  });
+
+  const helixEnabled = SettingsDefaultsManager.get('CLAUDE_MEM_HELIX_ENABLED') === 'true'
+    || SettingsDefaultsManager.get('CLAUDE_MEM_DB_BACKEND').includes('helix');
+  const helixVersion = probeVersion('helix');
+  checks.push({
+    name: 'Helix CLI',
+    status: helixEnabled ? (helixVersion ? 'ok' : 'warn') : (helixVersion ? 'ok' : 'warn'),
+    detail: helixVersion
+      ? helixVersion
+      : helixEnabled
+        ? 'not found — Helix backend cannot start until installed'
+        : 'not found — only needed when CLAUDE_MEM_DB_BACKEND uses helix',
     required: false,
   });
 

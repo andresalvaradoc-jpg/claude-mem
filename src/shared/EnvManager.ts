@@ -32,17 +32,19 @@ const BLOCKED_ENV_VARS = [
   'CLAUDE_CODE_OAUTH_TOKEN', // Issue #2215: prevent stale parent-process token from leaking into
                              // isolated env. The fresh token is read from the keychain at spawn
                              // time by buildIsolatedEnvWithFreshOAuth().
-  // Issue #2357 (defense-in-depth): host CLI effort config, not part of the
-  // plugin's contract. The SDK subprocess reads CLAUDE_CODE_EFFORT_LEVEL and
-  // forwards it as the `effort` Messages API parameter; models that don't
-  // support effort (Haiku 4.5, Sonnet 4.5, older) reject with a permanent
-  // HTTP 400, which previously retried forever. env-sanitizer's CLAUDE_CODE_*
-  // prefix filter already strips these on spawn paths that chain sanitizeEnv,
-  // but BLOCKED_ENV_VARS is the canonical leak deny-list — naming them here
-  // guarantees buildIsolatedEnv() strips them even on a path that forgets to
-  // chain sanitizeEnv.
-  'CLAUDE_CODE_EFFORT_LEVEL',
-  'CLAUDE_CODE_ALWAYS_ENABLE_EFFORT',
+  // Issue #2620: routing-mode flags + model overrides leak from the host Claude
+  // Code CLI (Bedrock/Vertex/Mantle setups) and reroute the worker's
+  // CLAUDE_MEM_MODEL onto an endpoint that does not accept it, producing
+  // `400 The provided model identifier is invalid` on every compression
+  // indefinitely. The worker uses its own OAuth subscription endpoint, so
+  // these host-side routing hints must be stripped. Same env-leak family as
+  // the CLAUDE_CODE_EFFORT_LEVEL leak fixed in #2357.
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_MANTLE',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
 ];
 
 export interface ClaudeMemEnv {
@@ -51,28 +53,41 @@ export interface ClaudeMemEnv {
   ANTHROPIC_AUTH_TOKEN?: string;
   GEMINI_API_KEY?: string;
   OPENROUTER_API_KEY?: string;
+  // Corporate-proxy / custom-CA passthrough (issue: behind Zscaler/EANDIS-style MITM
+  // proxies the daemon can't reach api.anthropic.com because session proxy + CA env
+  // are stripped by env-sanitizer. Declaring them here is the explicit opt-in.)
+  HTTPS_PROXY?: string;
+  HTTP_PROXY?: string;
+  NO_PROXY?: string;
+  SSL_CERT_FILE?: string;
+  REQUESTS_CA_BUNDLE?: string;
+  CURL_CA_BUNDLE?: string;
+  NODE_EXTRA_CA_CERTS?: string;
 }
 
 /**
- * The only env keys ever copied out of ~/.claude-mem/.env. This is the
- * whitelist that load/save/buildIsolatedEnv enforce — only these five keys
- * cross the boundary. Do NOT replace the per-key copy loops with
- * Object.assign(result, parsed): that would let arbitrary keys (a leaked
- * CLAUDE_CODE_* or a typo'd ANTHROPIC_* variant) through (see #2375).
+ * Keys in ~/.claude-mem/.env that, when set, should be propagated to the
+ * worker daemon's process.env at boot. These are exactly the corporate
+ * connectivity vars stripped by env-sanitizer (proxy) plus the standard
+ * CA-bundle vars (so Node fetch / Python requests / curl all trust the
+ * corporate root CA when running through a TLS-intercepting proxy).
+ *
+ * They are intentionally NOT read from the parent shell environment —
+ * the daemon should only honor them when the operator declares them
+ * explicitly in the persistent .env file. This keeps the strict default
+ * (session proxy never silently latches onto the daemon) while giving
+ * corporate-network users a clean configuration path.
  */
-const CREDENTIAL_KEYS = [
-  'ANTHROPIC_API_KEY',
-  'ANTHROPIC_BASE_URL',
-  'ANTHROPIC_AUTH_TOKEN',
-  'GEMINI_API_KEY',
-  'OPENROUTER_API_KEY',
+export const PROXY_AND_CA_PASSTHROUGH_KEYS = [
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'REQUESTS_CA_BUNDLE',
+  'CURL_CA_BUNDLE',
+  'NODE_EXTRA_CA_CERTS',
 ] as const;
 
-// Node's stdlib .env parser (util.parseEnv, Node ≥20.12 / stable in 24):
-// handles `#` comments, blank lines, KEY=VALUE, and quote-stripping. The
-// downstream CREDENTIAL_KEYS whitelist still filters the result — arbitrary
-// keys in the file never reach a ClaudeMemEnv. serializeEnvFile is kept custom
-// (header banner + selective quoting; no stdlib equivalent).
 function parseEnvFile(content: string): Record<string, string> {
   return parseEnv(content) as Record<string, string>;
 }
@@ -104,9 +119,9 @@ function serializeEnvFile(env: Record<string, string>): string {
  * the SDK subprocess; they are re-injected here (and in buildIsolatedEnv)
  * exclusively from the file.
  *
- * The whitelist is enforced by the CREDENTIAL_KEYS copy loop below — only the
- * five named keys are ever copied out (see CREDENTIAL_KEYS for why this must
- * not become Object.assign(result, parsed)).
+ * The whitelist is enforced by the copy loops below. Do not replace them with
+ * Object.assign(result, parsed): arbitrary keys in ~/.claude-mem/.env must not
+ * cross into process.env or subprocess env.
  */
 export function loadClaudeMemEnv(): ClaudeMemEnv {
   const envFile = envFilePath();
@@ -119,8 +134,14 @@ export function loadClaudeMemEnv(): ClaudeMemEnv {
     const parsed = parseEnvFile(content);
 
     const result: ClaudeMemEnv = {};
-    for (const key of CREDENTIAL_KEYS) {
-      if (parsed[key]) result[key] = parsed[key];
+    if (parsed.ANTHROPIC_API_KEY) result.ANTHROPIC_API_KEY = parsed.ANTHROPIC_API_KEY;
+    if (parsed.ANTHROPIC_BASE_URL) result.ANTHROPIC_BASE_URL = parsed.ANTHROPIC_BASE_URL;
+    if (parsed.ANTHROPIC_AUTH_TOKEN) result.ANTHROPIC_AUTH_TOKEN = parsed.ANTHROPIC_AUTH_TOKEN;
+    if (parsed.GEMINI_API_KEY) result.GEMINI_API_KEY = parsed.GEMINI_API_KEY;
+    if (parsed.OPENROUTER_API_KEY) result.OPENROUTER_API_KEY = parsed.OPENROUTER_API_KEY;
+    for (const key of PROXY_AND_CA_PASSTHROUGH_KEYS) {
+      const value = parsed[key];
+      if (value) (result as Record<string, string>)[key] = value;
     }
 
     return result;
@@ -189,6 +210,19 @@ export function buildIsolatedEnv(includeCredentials: boolean = true): Record<str
       const value = credentials[key];
       if (value) isolatedEnv[key] = value;
     }
+    for (const key of PROXY_AND_CA_PASSTHROUGH_KEYS) {
+      const value = credentials[key];
+      if (value) isolatedEnv[key] = value;
+    }
+
+    // Corporate proxy / custom CA: when declared explicitly in ~/.claude-mem/.env
+    // we re-inject these into the spawned subprocess env. env-sanitizer otherwise
+    // strips proxy vars from the parent shell to prevent silent session-bound
+    // latching; this path is the documented opt-in for corporate networks.
+    for (const key of PROXY_AND_CA_PASSTHROUGH_KEYS) {
+      const value = (credentials as Record<string, string | undefined>)[key];
+      if (value) isolatedEnv[key] = value;
+    }
 
     // Note: CLAUDE_CODE_OAUTH_TOKEN is intentionally NOT copied from
     // process.env here. OAuth tokens have refresh semantics that this
@@ -198,6 +232,70 @@ export function buildIsolatedEnv(includeCredentials: boolean = true): Record<str
   }
 
   return isolatedEnv;
+}
+
+export function applyProxyAndCaFromEnvFile(): string[] {
+  const env = loadClaudeMemEnv();
+  const applied: string[] = [];
+
+  for (const key of AMBIENT_PROXY_AND_CA_ENV_KEYS) {
+    delete process.env[key];
+  }
+
+  for (const key of PROXY_AND_CA_PASSTHROUGH_KEYS) {
+    const value = env[key];
+    if (!value) continue;
+
+    process.env[key] = value;
+    applied.push(key);
+
+    if (key === 'HTTPS_PROXY') process.env.https_proxy = value;
+    if (key === 'HTTP_PROXY') process.env.http_proxy = value;
+    if (key === 'NO_PROXY') process.env.no_proxy = value;
+  }
+
+  return applied;
+}
+
+/**
+ * Apply proxy and CA passthrough values from ~/.claude-mem/.env onto the
+ * current process.env. This is intended to be called once at worker daemon
+ * startup so that:
+ *   - the worker itself (Node fetch in plugin code paths) honors the proxy
+ *   - subprocess spawns that inherit process.env (chroma-mcp, hook helpers)
+ *     get the proxy and CA chain without needing case-by-case wiring
+ *   - explicit isolated-env builds via buildIsolatedEnv() still pick them up
+ *     because they read from loadClaudeMemEnv() (file-of-record), not env.
+ *
+ * Existing env vars are NOT overwritten — a parent-shell value still wins.
+ * This preserves the test fixtures that set explicit values via env.
+ *
+ * Safe to call multiple times. Returns the list of keys actually applied
+ * (useful for boot-time logging).
+ */
+export function applyProxyAndCaFromEnvFile(): string[] {
+  const credentials = loadClaudeMemEnv();
+  const applied: string[] = [];
+  for (const key of PROXY_AND_CA_PASSTHROUGH_KEYS) {
+    const value = (credentials as Record<string, string | undefined>)[key];
+    if (value && !process.env[key]) {
+      process.env[key] = value;
+      applied.push(key);
+      // Mirror the upper/lowercase variants for proxy vars so libraries that
+      // only consult one casing (curl-style lowercase vs Node's uppercase)
+      // both see the value.
+      if (key === 'HTTPS_PROXY' && !process.env.https_proxy) {
+        process.env.https_proxy = value;
+      }
+      if (key === 'HTTP_PROXY' && !process.env.http_proxy) {
+        process.env.http_proxy = value;
+      }
+      if (key === 'NO_PROXY' && !process.env.no_proxy) {
+        process.env.no_proxy = value;
+      }
+    }
+  }
+  return applied;
 }
 
 /**

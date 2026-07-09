@@ -8,9 +8,9 @@ import { buildSpawnSyncInvocation, lookupWindowsCommand, spawnHidden } from '../
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
-import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
+import { SettingsDefaultsManager, writeSettingsFileSecure, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
-import { writeJsonFileAtomic as writeSettingsJsonAtomic } from '../../shared/atomic-json.js';
+import { parseJsonWithBom, writeJsonFileAtomic as writeSettingsJsonAtomic } from '../../shared/atomic-json.js';
 import { loadClaudeMemEnv, saveClaudeMemEnv } from '../../shared/EnvManager.js';
 import { ensureWorkerStarted, type WorkerStartResult } from '../../services/worker-spawner.js';
 import { formatHostForUrl } from '../../shared/worker-utils.js';
@@ -34,7 +34,16 @@ import {
 import { extractEresolveBlock, isEresolve, runNpmStrict } from '../install/npm-install-helper.js';
 
 function getSetting<K extends keyof SettingsDefaults>(key: K): SettingsDefaults[K] {
-  return SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH)[key];
+  if (process.env[key] !== undefined) {
+    return process.env[key] as SettingsDefaults[K];
+  }
+  try {
+    const value = readFlatSettings(USER_SETTINGS_PATH)?.[key];
+    if (value !== undefined) return value as SettingsDefaults[K];
+  } catch {
+    // Optional settings may be absent or hand-edited invalid JSON; fall back to defaults.
+  }
+  return SettingsDefaultsManager.get(key);
 }
 
 const isInteractive = process.stdin.isTTY === true;
@@ -159,7 +168,7 @@ import {
   readPluginVersion,
   writeJsonFileAtomic,
 } from '../utils/paths.js';
-import { readJsonSafe } from '../../utils/json-utils.js';
+import { readJsonSafe, stripBom } from '../../utils/json-utils.js';
 import { readFlatSettings } from '../utils/settings.js';
 import { shutdownWorkerAndWait } from '../../services/install/shutdown-helper.js';
 import { detectInstalledIDEs } from './ide-detection.js';
@@ -243,33 +252,43 @@ async function resolveClaudeAutoMemoryChoice(
   selectedIDEs: string[],
   options: InstallOptions,
 ): Promise<ClaudeAutoMemoryChoice> {
-  if (!selectedIDEs.includes('claude-code')) {
+  if (!selectedIDEs.includes('claude-code') && !selectedIDEs.includes('claude')) {
     return 'not-applicable';
+  }
+
+  // Explicit flags win, in both directions. --keep-auto-memory is the opt-out
+  // from the new disable-by-default behavior; --disable-auto-memory remains for
+  // symmetry / scripts that set it explicitly.
+  if (options.keepAutoMemory) {
+    return 'leave-enabled';
   }
 
   if (options.disableAutoMemory) {
     return 'disable';
   }
 
+  // Disable by default. Native auto-memory creates shadow state and competes with
+  // claude-mem for context-window tokens, so non-interactive/CI installs disable
+  // it too unless --keep-auto-memory is passed.
   if (!isInteractive) {
-    return 'leave-enabled';
+    return 'disable';
   }
 
   const choice = await p.select<'leave-enabled' | 'disable'>({
     message: 'Disable Claude Code auto-memory?',
     options: [
       {
-        value: 'leave-enabled',
-        label: 'Leave enabled',
-        hint: 'Recommended; keeps Claude Code native memory visible on startup.',
-      },
-      {
         value: 'disable',
         label: 'Disable auto-memory',
-        hint: 'Only if you explicitly want claude-mem to replace native startup memory.',
+        hint: 'Recommended; native auto-memory conflicts with claude-mem and competes for context tokens.',
+      },
+      {
+        value: 'leave-enabled',
+        label: 'Leave enabled',
+        hint: 'Keep Claude Code native memory on (not recommended alongside claude-mem).',
       },
     ],
-    initialValue: 'leave-enabled',
+    initialValue: 'disable',
   });
 
   if (p.isCancel(choice)) {
@@ -295,6 +314,7 @@ function makeIDETask(ideId: string, summary: InstallSummary): TaskDescriptor | n
   };
 
   switch (ideId) {
+    case 'claude':
     case 'claude-code': {
       return {
         title: 'Claude Code: registering plugin',
@@ -320,6 +340,40 @@ function makeIDETask(ideId: string, summary: InstallSummary): TaskDescriptor | n
             return `Cursor: hooks + MCP installed ${styleText('green', 'OK')}`;
           }
           return `Cursor: hooks installed; MCP setup failed — run \`npx claude-mem cursor mcp\` ${styleText('yellow', '!')}`;
+        },
+      };
+    }
+
+    case 'antigravity-cli': {
+      return {
+        title: 'Antigravity CLI: installing hooks',
+        task: async (message) => {
+          message('Loading Antigravity CLI installer…');
+          const { installAntigravityCliHooks } = await import('../../services/integrations/AntigravityCliHooksInstaller.js');
+          message('Installing Antigravity CLI hooks…');
+          const { result, output } = await bufferConsole(() => installAntigravityCliHooks());
+          if (result !== 0) {
+            recordFailure('Antigravity CLI: hook installation failed', output);
+            return `Antigravity CLI: hook installation failed ${pc.red('FAIL')}`;
+          }
+          return `Antigravity CLI: hooks installed ${pc.green('OK')}`;
+        },
+      };
+    }
+
+    case 'kimi-code': {
+      return {
+        title: 'Kimi Code CLI: installing hooks',
+        task: async (message) => {
+          message('Loading Kimi Code CLI installer…');
+          const { installKimiCodeHooks } = await import('../../services/integrations/KimiCodeHooksInstaller.js');
+          message('Installing Kimi Code CLI hooks…');
+          const { result, output } = await bufferConsole(() => installKimiCodeHooks());
+          if (result !== 0) {
+            recordFailure('Kimi Code CLI: hook installation failed', output);
+            return `Kimi Code CLI: hook installation failed ${pc.red('FAIL')}`;
+          }
+          return `Kimi Code CLI: hooks installed ${pc.green('OK')}`;
         },
       };
     }
@@ -371,6 +425,23 @@ function makeIDETask(ideId: string, summary: InstallSummary): TaskDescriptor | n
             return `OpenClaw: plugin installation failed ${styleText('red', 'FAIL')}`;
           }
           return `OpenClaw: plugin installed ${styleText('green', 'OK')}`;
+        },
+      };
+    }
+
+    case 'kiro-cli': {
+      return {
+        title: 'Kiro CLI: installing agent hooks + MCP + skills',
+        task: async (message) => {
+          message('Loading Kiro CLI installer…');
+          const { installKiroCliIntegration } = await import('../../services/integrations/KiroCliInstaller.js');
+          message('Patching Kiro agent configs…');
+          const { result, output } = await bufferConsole(() => installKiroCliIntegration());
+          if (result !== 0) {
+            recordFailure('Kiro CLI: integration setup failed', output);
+            return `Kiro CLI: integration setup failed ${styleText('red', 'FAIL')}`;
+          }
+          return `Kiro CLI: agent hooks + MCP + skills installed ${styleText('green', 'OK')}`;
         },
       };
     }
@@ -651,6 +722,7 @@ function copyPluginToMarketplace(): void {
   const allowedTopLevelEntries = [
     '.agents',
     '.codex-plugin',
+    '.kimi-plugin',
     'plugin',
     'package.json',
     'package-lock.json',
@@ -674,6 +746,10 @@ function copyPluginToMarketplace(): void {
       force: true,
     });
   }
+
+  if (IS_WINDOWS) {
+    rewriteInstalledClaudeCodeHooksForWindows(join(marketplaceDir, 'plugin'));
+  }
 }
 
 function copyPluginToCache(version: string): void {
@@ -683,6 +759,27 @@ function copyPluginToCache(version: string): void {
   rmSync(cachePath, { recursive: true, force: true });
   ensureDirectoryExists(cachePath);
   cpSync(sourcePluginDirectory, cachePath, { recursive: true, force: true });
+
+  if (IS_WINDOWS) {
+    rewriteInstalledClaudeCodeHooksForWindows(cachePath);
+  }
+}
+
+function writeMarketplaceInstallMarker(version: string, bunVersion: string, uvVersion: string): void {
+  writeInstallMarker(join(marketplaceDirectory(), 'plugin'), version, bunVersion, uvVersion);
+}
+
+function defaultMarketplaceRuntimeReadyPaths(): string[] {
+  const pluginDir = join(marketplaceDirectory(), 'plugin');
+  return [
+    join(pluginDir, 'scripts', 'worker-service.cjs'),
+    join(pluginDir, 'node_modules', 'zod', 'package.json'),
+    join(pluginDir, 'node_modules', 'zod', 'v3'),
+  ];
+}
+
+export function isMarketplaceRuntimeReady(requiredPaths = defaultMarketplaceRuntimeReadyPaths()): boolean {
+  return requiredPaths.every((filePath) => existsSync(filePath));
 }
 
 /**
@@ -745,16 +842,37 @@ async function runNpmInstallInMarketplace(summary: InstallSummary): Promise<void
   }, summary);
 }
 
-function mergeSettings(updates: Record<string, string>): boolean {
-  const path = USER_SETTINGS_PATH;
+function settingsWriteTarget(settings: Record<string, unknown>): Record<string, unknown> {
+  return settings.env && typeof settings.env === 'object' && !Array.isArray(settings.env)
+    ? settings.env as Record<string, unknown>
+    : settings;
+}
+
+export function mergeSettings(updates: Record<string, string>, path = USER_SETTINGS_PATH): boolean {
   try {
-    let current: Record<string, unknown> = {};
+    // Read the FULL document so we can write it back intact. The
+    // Claude-Code-style settings.json wraps env vars in a top-level `env`
+    // block and exposes peer keys at the root (hooks, permissions,
+    // apiKeyHelper, model, statusLine, etc.). readFlatSettings unwraps the
+    // env subtree for reads, but writing that flattened view back as the
+    // entire file silently drops every non-env top-level key — destroying
+    // user configuration that disableClaudeAutoMemory + writeJsonFileAtomic
+    // had carefully written.
+    //
+    // Track whether the file uses the env-nested shape so we mutate only the
+    // relevant subtree and preserve every other top-level key on write.
+    let document: Record<string, unknown> = {};
+    let envNested = false;
     if (existsSync(path)) {
       try {
-        current = { ...readFlatSettings(path) };
+        const parsed = parseJsonWithBom(readFileSync(path, 'utf-8'));
+        if (parsed && typeof parsed === 'object') {
+          document = parsed as Record<string, unknown>;
+          envNested = typeof document.env === 'object' && document.env !== null;
+        }
       } catch (parseError: unknown) {
         console.warn('[install] Failed to parse existing settings.json, starting from empty:', parseError instanceof Error ? parseError.message : String(parseError));
-        current = {};
+        document = {};
       }
     } else {
       const dir = dirname(path);
@@ -763,11 +881,14 @@ function mergeSettings(updates: Record<string, string>): boolean {
       }
     }
 
+    const target = envNested
+      ? (document.env as Record<string, unknown>)
+      : document;
     for (const [key, value] of Object.entries(updates)) {
-      current[key] = value;
+      target[key] = value;
     }
 
-    writeSettingsJsonAtomic(path, current);
+    writeSettingsJsonAtomic(path, document);
     return true;
   } catch (error: unknown) {
     log.error(`Failed to write settings to ${path}: ${error instanceof Error ? error.message : String(error)}`);
@@ -775,7 +896,7 @@ function mergeSettings(updates: Record<string, string>): boolean {
   }
 }
 
-type ProviderId = 'claude' | 'gemini' | 'openrouter';
+type ProviderId = 'claude' | 'gemini' | 'openrouter' | 'agy-cli';
 type ClaudeAccessMode = 'subscription' | 'api-key';
 type ClaudeApiMode = 'direct' | 'gateway';
 // Phase 1d: Persisted DB literals (`server_beta_schema_migrations`, job_type
@@ -919,8 +1040,17 @@ async function bootstrapAndPersistServerApiKey(): Promise<void> {
   );
 }
 
-async function promptProvider(options: InstallOptions): Promise<ProviderId> {
-  const initialProvider = (getSetting('CLAUDE_MEM_PROVIDER') as ProviderId) || 'claude';
+async function promptProvider(options: InstallOptions, selectedIDEs: string[] = []): Promise<ProviderId> {
+  // Kiro-targeted installs default to the kiro provider (compression on the
+  // user's Kiro subscription — no API key, no co-installed Claude Code).
+  // This decision must live HERE and not in the Kiro installer: unrelated
+  // loadFromFile calls materialise the 'claude' fallback into settings.json
+  // before the IDE tasks run, so only this flow can tell an explicit choice
+  // (--provider flag / prompt selection) from the written default.
+  const kiroTargeted = selectedIDEs.includes('kiro-cli');
+  const initialProvider = kiroTargeted
+    ? 'kiro'
+    : ((getSetting('CLAUDE_MEM_PROVIDER') as ProviderId) || 'claude');
 
   const persistClaudeProvider = (authMethod?: 'subscription' | 'api-key' | 'gateway') => {
     const resolvedAuthMethod = authMethod ?? resolveClaudeAuthMethod();
@@ -1040,10 +1170,21 @@ async function promptProvider(options: InstallOptions): Promise<ProviderId> {
         persistClaudeProvider();
         return 'claude';
       }
+      if (options.provider === 'agy-cli') {
+        const wrote = mergeSettings({ CLAUDE_MEM_PROVIDER: 'agy-cli' });
+        if (wrote) log.info('Saved provider=agy-cli to ~/.claude-mem/settings.json');
+        log.info('Agy CLI provider uses your Antigravity login. Ensure `agy` is installed and Antigravity can authenticate.');
+        return 'agy-cli';
+      }
       const wrote = mergeSettings({ CLAUDE_MEM_PROVIDER: options.provider });
       if (wrote) log.info(`Saved provider=${options.provider} to ~/.claude-mem/settings.json`);
       log.warn(`Provider=${options.provider} requested non-interactively. API key prompt skipped — set CLAUDE_MEM_${options.provider.toUpperCase()}_API_KEY and CLAUDE_MEM_PROVIDER in settings.json or env manually if not already set.`);
       return options.provider;
+    }
+    if (kiroTargeted) {
+      const wrote = mergeSettings({ CLAUDE_MEM_PROVIDER: 'kiro' });
+      if (wrote) log.info('Saved provider=kiro to ~/.claude-mem/settings.json (Kiro CLI install default — pass --provider to choose another)');
+      return 'kiro';
     }
     return initialProvider;
   }
@@ -1101,7 +1242,9 @@ async function promptProvider(options: InstallOptions): Promise<ProviderId> {
       options: [
         { value: 'claude', label: 'Claude Agent SDK (recommended)' },
         { value: 'gemini', label: 'Gemini' },
+        { value: 'agy-cli', label: 'Agy CLI (uses your Antigravity login)' },
         { value: 'openrouter', label: 'OpenRouter' },
+        { value: 'deepseek', label: 'DeepSeek' },
       ],
       initialValue: initialProvider,
     });
@@ -1117,10 +1260,23 @@ async function promptProvider(options: InstallOptions): Promise<ProviderId> {
     return 'claude';
   }
 
+  if (selectedProvider === 'agy-cli') {
+    const wrote = mergeSettings({ CLAUDE_MEM_PROVIDER: 'agy-cli' });
+    if (wrote) log.info('Saved provider=agy-cli to ~/.claude-mem/settings.json');
+    if (hasAgyExecutable()) {
+      log.info('Found the `agy` CLI — observations will be generated through your Antigravity login.');
+    } else {
+      log.warn('The `agy` CLI was not found. Install Antigravity CLI or set CLAUDE_MEM_AGY_CLI_PATH.');
+    }
+    return 'agy-cli';
+  }
+
   const providerLabel = selectedProvider === 'gemini' ? 'Gemini' : 'OpenRouter';
   const keyEnvName = selectedProvider === 'gemini'
     ? 'CLAUDE_MEM_GEMINI_API_KEY'
-    : 'CLAUDE_MEM_OPENROUTER_API_KEY';
+    : selectedProvider === 'openrouter'
+    ? 'CLAUDE_MEM_OPENROUTER_API_KEY'
+    : 'CLAUDE_MEM_DEEPSEEK_API_KEY';
 
   const existingKey = getSetting(keyEnvName as keyof SettingsDefaults) as string | undefined;
   if (existingKey && existingKey.trim().length > 0) {
@@ -1226,6 +1382,38 @@ async function promptClaudeModel(options: InstallOptions): Promise<void> {
   const wrote = mergeSettings({ CLAUDE_MEM_MODEL: selectedModel });
   if (wrote) {
     log.info(`Saved Claude model=${selectedModel} to ~/.claude-mem/settings.json`);
+  }
+}
+
+async function promptCodexModel(options: InstallOptions): Promise<void> {
+  const initialModel = getSetting('CLAUDE_MEM_CODEX_MODEL') || 'gpt-5.3-codex-spark';
+
+  if (options.model) {
+    const wrote = mergeSettings({ CLAUDE_MEM_CODEX_MODEL: options.model });
+    if (wrote) {
+      log.info(`Saved Codex model=${options.model} to ~/.claude-mem/settings.json`);
+    }
+    return;
+  }
+
+  if (!isInteractive) return;
+
+  const result = await p.text({
+    message: 'Which Codex model should claude-mem use to compress observations?',
+    placeholder: 'gpt-5.3-codex-spark',
+    defaultValue: initialModel,
+    validate: (v?: string) => (!v || v.trim().length === 0) ? 'Model required' : undefined,
+  });
+
+  if (p.isCancel(result)) {
+    p.cancel('Installation cancelled.');
+    process.exit(0);
+  }
+
+  const selectedModel = String(result).trim();
+  const wrote = mergeSettings({ CLAUDE_MEM_CODEX_MODEL: selectedModel });
+  if (wrote) {
+    log.info(`Saved Codex model=${selectedModel} to ~/.claude-mem/settings.json`);
   }
 }
 
@@ -1402,10 +1590,14 @@ async function promptCmemOnlineOptIn(version: string): Promise<void> {
 
 export interface InstallOptions {
   ide?: string;
-  provider?: 'claude' | 'gemini' | 'openrouter';
+  provider?: 'claude' | 'gemini' | 'openrouter' | 'agy-cli';
   model?: string;
   noAutoStart?: boolean;
   disableAutoMemory?: boolean;
+  // Inverse of disableAutoMemory. Disabling Claude Code native auto-memory is the
+  // DEFAULT now (it competes with claude-mem); this opts back into keeping it on,
+  // both interactively and in non-interactive/CI installs.
+  keepAutoMemory?: boolean;
   // #2543 — non-interactive runtime selection. `server` is the operator-facing
   // alias for the canonical `server-beta` runtime id.
   runtime?: 'worker' | 'server' | 'server-beta';
@@ -1518,9 +1710,11 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
   }
 
   const selectedRuntime = await promptRuntime(options);
-  const selectedProvider = await promptProvider(options);
+  const selectedProvider = await promptProvider(options, selectedIDEs);
   if (selectedProvider === 'claude') {
     await promptClaudeModel(options);
+  } else if (selectedProvider === 'codex') {
+    await promptCodexModel(options);
   }
 
   let workerStartResult: WorkerStartResult = 'dead';
@@ -1601,9 +1795,9 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
             } finally {
               stopHeartbeat();
             }
-            writeInstallMarker(cacheDir, version, bunVersion, uvVersion);
           }
-          return `Runtime ready (Bun ${bunVersion}, uv ${uvVersion}) ${styleText('green', 'OK')}`;
+          writeInstallMarker(join(marketplaceDirectory(), 'plugin'), version, bunVersion, uvVersion);
+          return `Runtime ready (Bun ${bunVersion}, uv ${uvVersion}) ${pc.green('OK')}`;
         },
       },
     ];
@@ -1636,20 +1830,53 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
           } finally {
             stopHeartbeat();
           }
+          if (!isMarketplaceRuntimeReady()) {
+            const pluginDir = join(marketplaceDirectory(), 'plugin');
+            const { bunPath } = await ensureBun(summary);
+            const pluginStopHeartbeat = startHeartbeat(message, 'Installing marketplace plugin runtime dependencies (bun install)…');
+            try {
+              await installPluginDependencies(pluginDir, bunPath);
+            } catch (error: unknown) {
+              installerError(ErrorSeverity.ABORT, {
+                component: 'marketplace-plugin-runtime',
+                phase: 'marketplace-deps',
+                cause: error instanceof Error ? error : new Error(String(error)),
+                details: `Failed to install plugin runtime dependencies in ${pluginDir}.`,
+              }, summary);
+            } finally {
+              pluginStopHeartbeat();
+            }
+          }
+          if (!isMarketplaceRuntimeReady()) {
+            installerError(ErrorSeverity.ABORT, {
+              component: 'marketplace-runtime',
+              phase: 'marketplace-deps',
+              cause: new Error('Marketplace runtime is missing required dependencies. Expected plugin/node_modules/zod/v3 next to the marketplace package.'),
+              details: 'Run `npx claude-mem repair` or reinstall so marketplace runtime dependencies are rebuilt.',
+            }, summary);
+          }
           return `Dependencies installed ${styleText('green', 'OK')}`;
         },
       });
     }
 
     await runTasks(tasks);
+
+    if (installedBunVersion && installedUvVersion) {
+      writeInstallMarker(cacheDir, version, installedBunVersion, installedUvVersion);
+      if (needsMarketplace && existsSync(join(marketplaceDirectory(), 'plugin', 'package.json'))) {
+        writeInstallMarker(marketplaceDirectory(), version, installedBunVersion, installedUvVersion);
+      }
+    }
   }
 
   const failedIDEs = await setupIDEs(selectedIDEs, summary);
 
-  // Optionally disable Claude Code's built-in auto-memory (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)
-  // when the user explicitly opts in, either through the interactive prompt or
-  // via --disable-auto-memory. claude-mem's hook-based memory is the intended
-  // source of cross-session context, but we no longer mutate settings.json silently.
+  // Disable Claude Code's built-in auto-memory (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)
+  // by default — it competes with claude-mem for context-window tokens. The user
+  // can opt back in via --keep-auto-memory or the interactive "Leave enabled"
+  // choice; resolveClaudeAutoMemoryChoice() decides. claude-mem's hook-based
+  // memory is the intended source of cross-session context.
   // Four-state so the summary can distinguish "wrote", "already set", "left enabled",
   // and "failed". A boolean would conflate the error path with a deliberate no-op.
   let autoMemoryStatus: 'disabled' | 'already-disabled' | 'left-enabled' | 'failed' | null = null;
@@ -1676,7 +1903,7 @@ async function runInstallCommandInner(options: InstallOptions, summary: InstallS
     }
   } else if (autoMemoryChoice === 'leave-enabled') {
     autoMemoryStatus = 'left-enabled';
-    log.info('Claude Code: leaving native auto-memory enabled unless you explicitly opt in to disabling it.');
+    log.info('Claude Code: keeping native auto-memory enabled (--keep-auto-memory). Note: it conflicts with claude-mem.');
   }
 
   // The server runtime is brought up via its own stack (Docker pg+redis +
@@ -1899,7 +2126,26 @@ async function runRepairCommandInner(summary: InstallSummary): Promise<void> {
         const { bunPath } = bun;
         await installPluginDependencies(cacheDir, bunPath);
         writeInstallMarker(cacheDir, version, bunVersion, uvVersion);
-        return `Runtime ready (Bun ${bunVersion}, uv ${uvVersion}) ${styleText('green', 'OK')}`;
+        if (existsSync(join(marketplaceDirectory(), 'plugin', 'package.json'))) {
+          writeInstallMarker(marketplaceDirectory(), version, bunVersion, uvVersion);
+        }
+        return `Runtime ready (Bun ${bunVersion}, uv ${uvVersion}) ${pc.green('OK')}`;
+      },
+    },
+    {
+      title: 'Repairing marketplace runtime',
+      task: async (message) => {
+        message('Repopulating marketplace root from npm package…');
+        copyPluginToMarketplace();
+        message('Reinstalling marketplace dependencies…');
+        const stopHeartbeat = startHeartbeat(message, 'Running npm install…');
+        try {
+          await runNpmInstallInMarketplace(summary);
+          writeInstallMarker(marketplaceDir, version, bunVersion, uvVersion);
+        } finally {
+          stopHeartbeat();
+        }
+        return `Marketplace runtime ready ${styleText('green', 'OK')}`;
       },
     },
     {

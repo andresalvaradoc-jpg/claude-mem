@@ -1,8 +1,9 @@
 import React, { useMemo, useRef, useEffect } from 'react';
-import { Observation, Summary, UserPrompt, FeedItem } from '../types';
+import { Observation, Summary, UserPrompt, FeedItem, FeedItemType } from '../types';
 import { ObservationCard } from './ObservationCard';
 import { SummaryCard } from './SummaryCard';
 import { PromptCard } from './PromptCard';
+import { AdvisorCallCard } from './AdvisorCallCard';
 import { ScrollToTop } from './ScrollToTop';
 import { UI } from '../constants/ui';
 
@@ -10,12 +11,14 @@ interface FeedProps {
   observations: Observation[];
   summaries: Summary[];
   prompts: UserPrompt[];
+  advisorCalls: AdvisorCall[];
   onLoadMore: () => void;
+  onDelete: (itemType: FeedItemType, id: number) => void;
   isLoading: boolean;
   hasMore: boolean;
 }
 
-export function Feed({ observations, summaries, prompts, onLoadMore, isLoading, hasMore }: FeedProps) {
+export function Feed({ observations, summaries, prompts, onLoadMore, onDelete, isLoading, hasMore }: FeedProps) {
   const loadMoreRef = useRef<HTMLDivElement>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   const onLoadMoreRef = useRef(onLoadMore);
@@ -52,11 +55,12 @@ export function Feed({ observations, summaries, prompts, onLoadMore, isLoading, 
     const combined = [
       ...observations.map(o => ({ ...o, itemType: 'observation' as const })),
       ...summaries.map(s => ({ ...s, itemType: 'summary' as const })),
-      ...prompts.map(p => ({ ...p, itemType: 'prompt' as const }))
+      ...prompts.map(p => ({ ...p, itemType: 'prompt' as const })),
+      ...advisorCalls.map(a => ({ ...a, itemType: 'advisor_call' as const }))
     ];
 
     return combined.sort((a, b) => b.created_at_epoch - a.created_at_epoch);
-  }, [observations, summaries, prompts]);
+  }, [observations, summaries, prompts, advisorCalls]);
 
   return (
     <div className="feed" ref={feedRef}>
@@ -65,22 +69,22 @@ export function Feed({ observations, summaries, prompts, onLoadMore, isLoading, 
         {items.map(item => {
           const key = `${item.itemType}-${item.id}`;
           if (item.itemType === 'observation') {
-            return <ObservationCard key={key} observation={item} />;
+            return <ObservationCard key={key} observation={item} onDelete={onDelete} />;
           } else if (item.itemType === 'summary') {
-            return <SummaryCard key={key} summary={item} />;
+            return <SummaryCard key={key} summary={item} onDelete={onDelete} />;
           } else {
-            return <PromptCard key={key} prompt={item} />;
+            return <PromptCard key={key} prompt={item} onDelete={onDelete} />;
           }
         })}
         {items.length === 0 && !isLoading && (
           <div style={{ textAlign: 'center', padding: '40px', color: '#8b949e' }}>
-            No items to display
+            {t('feed.noItems')}
           </div>
         )}
         {isLoading && (
           <div style={{ textAlign: 'center', padding: '20px', color: '#8b949e' }}>
             <div className="spinner" style={{ display: 'inline-block', marginRight: '10px' }}></div>
-            Loading more...
+            {t('feed.loadingMore')}
           </div>
         )}
         {hasMore && !isLoading && items.length > 0 && (
@@ -88,7 +92,7 @@ export function Feed({ observations, summaries, prompts, onLoadMore, isLoading, 
         )}
         {!hasMore && items.length > 0 && (
           <div style={{ textAlign: 'center', padding: '20px', color: '#8b949e', fontSize: '14px' }}>
-            No more items to load
+            {t('feed.noMoreItems')}
           </div>
         )}
       </div>

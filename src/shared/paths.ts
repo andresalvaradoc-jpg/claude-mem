@@ -49,6 +49,25 @@ export const OBSERVER_SESSIONS_DIR = join(DATA_DIR, 'observer-sessions');
 
 export const OBSERVER_SESSIONS_PROJECT = basename(OBSERVER_SESSIONS_DIR);
 
+/** Stable fallback workspace and per-turn log directory for Agy CLI sessions. */
+export const AGY_CLI_SESSIONS_DIR = join(DATA_DIR, 'agy-cli-sessions');
+
+export const CLAUDE_SETTINGS_PATH = join(CLAUDE_CONFIG_DIR, 'settings.json');
+export const CLAUDE_COMMANDS_DIR = join(CLAUDE_CONFIG_DIR, 'commands');
+export const CLAUDE_MD_PATH = join(CLAUDE_CONFIG_DIR, 'CLAUDE.md');
+
+export function getProjectArchiveDir(projectName: string): string {
+  return join(ARCHIVES_DIR, projectName);
+}
+
+export function resolveUserSettingsPath(): string {
+  return join(resolveDataDir(), 'settings.json');
+}
+
+export function resolveDbPath(): string {
+  return join(resolveDataDir(), 'claude-mem.db');
+}
+
 export function ensureDir(dirPath: string): void {
   mkdirSync(dirPath, { recursive: true });
 }
@@ -69,11 +88,72 @@ export const paths = {
   settings: () => join(DATA_DIR, 'settings.json'),
   database: () => join(DATA_DIR, 'claude-mem.db'),
   chroma: () => join(DATA_DIR, 'chroma'),
+  helix: () => join(DATA_DIR, 'helix'),
   combinedCerts: () => join(DATA_DIR, 'combined_certs.pem'),
   transcriptsConfig: () => join(DATA_DIR, 'transcript-watch.json'),
   transcriptsState: () => join(DATA_DIR, 'transcript-watch-state.json'),
+  cloudSyncState: () => join(DATA_DIR, 'cloud-sync-state.json'),
   corpora: () => join(DATA_DIR, 'corpora'),
   supervisorRegistry: () => join(DATA_DIR, 'supervisor.json'),
   envFile: () => join(DATA_DIR, '.env'),
   logsDir: () => LOGS_DIR,
 } as const;
+
+/**
+ * Get the database type ('sqlite' or 'mysql')
+ */
+export function getDatabaseType(): string {
+  // 1. Environment variable takes priority
+  if (process.env.CLAUDE_MEM_DATABASE_TYPE) {
+    const t = process.env.CLAUDE_MEM_DATABASE_TYPE;
+    if (t === 'mysql' || t === 'sqlite') return t;
+  }
+  // 2. Fall back to settings.json (same pattern as resolveDataDir)
+  try {
+    const settingsPath = join(homedir(), '.claude-mem', 'settings.json');
+    if (existsSync(settingsPath)) {
+      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
+      const dbType = settings.env?.CLAUDE_MEM_DATABASE_TYPE ?? settings.CLAUDE_MEM_DATABASE_TYPE;
+      if (dbType === 'mysql' || dbType === 'sqlite') return dbType;
+    }
+  } catch { /* ignore */ }
+  // 3. Default
+  return 'sqlite';
+}
+
+/**
+ * Get MySQL connection configuration
+ */
+export function getMySQLConfig(): {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+} {
+  // Read from settings.json as fallback
+  let settings: Record<string, unknown> = {};
+  try {
+    const settingsPath = join(homedir(), '.claude-mem', 'settings.json');
+    if (existsSync(settingsPath)) {
+      const raw = JSON.parse(readFileSync(settingsPath, 'utf-8'));
+      settings = raw.env ?? raw;
+    }
+  } catch { /* ignore */ }
+
+  const get = (key: string): string => {
+    return process.env[key] ?? (settings[key] as string) ?? SettingsDefaultsManager.get(key as any);
+  };
+  const getInt = (key: string): number => {
+    const v = get(key);
+    return parseInt(v, 10);
+  };
+
+  return {
+    host: get('CLAUDE_MEM_MYSQL_HOST'),
+    port: getInt('CLAUDE_MEM_MYSQL_PORT'),
+    user: get('CLAUDE_MEM_MYSQL_USER'),
+    password: get('CLAUDE_MEM_MYSQL_PASSWORD'),
+    database: get('CLAUDE_MEM_MYSQL_DATABASE'),
+  };
+}

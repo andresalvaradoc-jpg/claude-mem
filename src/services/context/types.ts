@@ -27,10 +27,18 @@ export interface ContextConfig {
   fullObservationField: 'narrative' | 'facts';
   showLastSummary: boolean;
   showLastMessage: boolean;
+
+  /**
+   * Whether observation refs in the inject panel can be fetched by id.
+   * When false (server-beta / Postgres UUID mode), refs are abbreviated to an
+   * 8-char prefix (display-only) and the legend points to title/semantic search.
+   * Defaults to true (full id shown) when omitted — backward compatible.
+   */
+  fetchByIdSupported?: boolean;
 }
 
 export interface Observation {
-  id: number;
+  id: number | string;
   memory_session_id: string;
   platform_source?: string;
   type: string;
@@ -45,6 +53,7 @@ export interface Observation {
   created_at: string;
   created_at_epoch: number;
   project?: string;
+  merged_into_project?: string | null;
 }
 
 export interface SessionSummary {
@@ -59,6 +68,7 @@ export interface SessionSummary {
   created_at: string;
   created_at_epoch: number;
   project?: string;
+  merged_into_project?: string | null;
 }
 
 export interface SummaryTimelineItem extends SessionSummary {

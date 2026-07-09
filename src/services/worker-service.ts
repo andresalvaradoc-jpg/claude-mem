@@ -8,16 +8,16 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { getWorkerPort, getWorkerHost, fetchWithTimeout, resolveWorkerScriptPath } from '../shared/worker-utils.js';
 import { getCurrentWorkerPid, verifyRestartedWorker } from './restart-verify.js';
 import { runShutdownSequence, type WorkerShutdownReason } from './worker-shutdown.js';
-import { DATA_DIR, DB_PATH, ensureDir } from '../shared/paths.js';
+import { DATA_DIR, DB_PATH, ensureDir, resolveDataDir, resolveDbPath } from '../shared/paths.js';
 import { HOOK_TIMEOUTS } from '../shared/hook-constants.js';
 import { getUptimeSeconds } from '../shared/uptime.js';
 import { SettingsDefaultsManager } from '../shared/SettingsDefaultsManager.js';
-import { getAuthMethodDescription } from '../shared/EnvManager.js';
+import { getAuthMethodDescription, applyProxyAndCaFromEnvFile } from '../shared/EnvManager.js';
 import { logger } from '../utils/logger.js';
 import { ChromaMcpManager } from './sync/ChromaMcpManager.js';
 import { ChromaSync } from './sync/ChromaSync.js';
 import { openConfiguredSqliteDatabase } from './sqlite/connection.js';
-import { configureSupervisorSignalHandlers, getSupervisor, startSupervisor } from '../supervisor/index.js';
+import { configureSupervisorSignalHandlers, getSupervisor, reapLeakedProcesses, startSupervisor } from '../supervisor/index.js';
 import { sanitizeEnv } from '../supervisor/env-sanitizer.js';
 
 import { ensureWorkerStarted as ensureWorkerStartedShared, type WorkerStartResult } from './worker-spawner.js';
@@ -48,6 +48,7 @@ import {
 } from './infrastructure/ProcessManager.js';
 import { runOneTimeV12_4_3Cleanup } from './infrastructure/CleanupV12_4_3.js';
 import {
+  forceKillStaleWorkerPortOwners,
   isPortInUse,
   waitForHealth,
   waitForReadiness,
@@ -57,7 +58,7 @@ import {
 import { performGracefulShutdown } from './infrastructure/GracefulShutdown.js';
 import { adoptMergedWorktrees, adoptMergedWorktreesForAllKnownRepos } from './infrastructure/WorktreeAdoption.js';
 
-import { Server } from './server/Server.js';
+import { Server } from '../shared/http/Server.js';
 import { BetterAuthRoutes } from '../server/auth/BetterAuthRoutes.js';
 import {
   createServerApiKey,
@@ -72,16 +73,28 @@ import {
   handleCursorCommand
 } from './integrations/CursorHooksInstaller.js';
 import {
-  handleAntigravityCliCommand
-} from './integrations/AntigravityCliHooksInstaller.js';
+  handleGeminiCliCommand
+} from './integrations/GeminiCliHooksInstaller.js';
+import {
+  handleKimiCodeCommand
+} from './integrations/KimiCodeHooksInstaller.js';
 
 import { DatabaseManager } from './worker/DatabaseManager.js';
 import { SessionManager } from './worker/SessionManager.js';
 import { SSEBroadcaster } from './worker/SSEBroadcaster.js';
-import { ClaudeProvider, classifyClaudeError } from './worker/ClaudeProvider.js';
+import { ClaudeProvider, classifyClaudeError, isDeepseekSelected, isDeepseekAvailable } from './worker/ClaudeProvider.js';
 import type { WorkerRef } from './worker/agents/types.js';
 import { GeminiProvider, classifyGeminiError, isGeminiSelected, isGeminiAvailable } from './worker/GeminiProvider.js';
+import {
+  AGY_CLI_UNAVAILABLE_MESSAGE,
+  AgyCliProvider,
+  isAgyCliSelected,
+  isAgyCliAvailable,
+} from './worker/AgyCliProvider.js';
 import { OpenRouterProvider, classifyOpenRouterError, isOpenRouterSelected, isOpenRouterAvailable } from './worker/OpenRouterProvider.js';
+import { KiroProvider, isKiroSelected, isKiroAvailable } from './worker/KiroProvider.js';
+import { CodexProvider, isCodexSelected } from './worker/CodexProvider.js';
+import { describeProviderAuthMethod } from './worker/provider-status.js';
 import { ClassifiedProviderError, isClassified, type ProviderErrorClass } from './worker/provider-errors.js';
 import { PaginationHelper } from './worker/PaginationHelper.js';
 import { SettingsManager } from './worker/SettingsManager.js';
@@ -93,16 +106,20 @@ import { SessionCompletionHandler } from './worker/session/SessionCompletionHand
 import { setIngestContext, attachIngestGeneratorStarter } from './worker/http/shared.js';
 import { DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, expandHomePath, filterNativeHookBackedCodexWatches, loadTranscriptWatchConfig } from './transcripts/config.js';
 import { TranscriptWatcher } from './transcripts/watcher.js';
+import { runTranscriptCommand } from './transcripts/cli.js';
 
 import { ViewerRoutes } from './worker/http/routes/ViewerRoutes.js';
 import { SessionRoutes } from './worker/http/routes/SessionRoutes.js';
 import { DataRoutes } from './worker/http/routes/DataRoutes.js';
+import { AdvisorRoutes } from './worker/http/routes/AdvisorRoutes.js';
 import { SearchRoutes } from './worker/http/routes/SearchRoutes.js';
 import { SettingsRoutes } from './worker/http/routes/SettingsRoutes.js';
 import { LogsRoutes } from './worker/http/routes/LogsRoutes.js';
 import { MemoryRoutes } from './worker/http/routes/MemoryRoutes.js';
+import { DedupRoutes } from './worker/http/routes/DedupRoutes.js';
 import { CorpusRoutes } from './worker/http/routes/CorpusRoutes.js';
 import { ChromaRoutes } from './worker/http/routes/ChromaRoutes.js';
+import { CloudSyncRoutes } from './worker/http/routes/CloudSyncRoutes.js';
 
 import { CorpusStore } from './worker/knowledge/CorpusStore.js';
 import { CorpusBuilder } from './worker/knowledge/CorpusBuilder.js';
@@ -133,6 +150,30 @@ export function buildStatusOutput(
     output.suppressOutput = true;
   }
   return output;
+}
+
+export interface AiProviderStatus {
+  provider: 'claude' | 'gemini' | 'openrouter' | 'agy-cli';
+  available: boolean;
+  error?: string;
+}
+
+export function getAiProviderStatus(): AiProviderStatus {
+  if (isOpenRouterSelected() && isOpenRouterAvailable()) {
+    return { provider: 'openrouter', available: true };
+  }
+  if (isAgyCliSelected()) {
+    const available = isAgyCliAvailable();
+    return {
+      provider: 'agy-cli',
+      available,
+      ...(!available && { error: AGY_CLI_UNAVAILABLE_MESSAGE }),
+    };
+  }
+  if (isGeminiSelected() && isGeminiAvailable()) {
+    return { provider: 'gemini', available: true };
+  }
+  return { provider: 'claude', available: true };
 }
 
 // Closed enum for worker_stopped telemetry — definition (and its
@@ -209,6 +250,7 @@ export class WorkerService implements WorkerRef {
   private sdkAgent: ClaudeProvider;
   private geminiAgent: GeminiProvider;
   private openRouterAgent: OpenRouterProvider;
+  private agyCliAgent: AgyCliProvider;
   private paginationHelper: PaginationHelper;
   private settingsManager: SettingsManager;
   private sessionEventBroadcaster: SessionEventBroadcaster;
@@ -240,6 +282,7 @@ export class WorkerService implements WorkerRef {
     this.sdkAgent = new ClaudeProvider(this.dbManager, this.sessionManager);
     this.geminiAgent = new GeminiProvider(this.dbManager, this.sessionManager);
     this.openRouterAgent = new OpenRouterProvider(this.dbManager, this.sessionManager);
+    this.agyCliAgent = new AgyCliProvider(this.dbManager, this.sessionManager);
 
     this.paginationHelper = new PaginationHelper(this.dbManager);
     this.settingsManager = new SettingsManager(this.dbManager);
@@ -272,11 +315,8 @@ export class WorkerService implements WorkerRef {
       onRestart: () => this.shutdown('restart'),
       workerPath: __filename,
       getAiStatus: () => {
-        let provider = 'claude';
-        if (isOpenRouterSelected() && isOpenRouterAvailable()) provider = 'openrouter';
-        else if (isGeminiSelected() && isGeminiAvailable()) provider = 'gemini';
         return {
-          provider,
+          ...getAiProviderStatus(),
           authMethod: getAuthMethodDescription(),
           lastInteraction: this.lastAiInteraction
             ? {
@@ -347,17 +387,21 @@ export class WorkerService implements WorkerRef {
     });
 
     this.server.registerRoutes(new ViewerRoutes(this.sseBroadcaster, this.dbManager, this.sessionManager));
-    const sessionRoutes = new SessionRoutes(this.sessionManager, this.dbManager, this.sdkAgent, this.geminiAgent, this.openRouterAgent, this.sessionEventBroadcaster, this, this.completionHandler);
+    const sessionRoutes = new SessionRoutes(this.sessionManager, this.dbManager, this.sdkAgent, this.geminiAgent, this.openRouterAgent, this.agyCliAgent, this.sessionEventBroadcaster, this, this.completionHandler);
     this.server.registerRoutes(sessionRoutes);
     attachIngestGeneratorStarter((sessionDbId, source) =>
       sessionRoutes.ensureGeneratorRunning(sessionDbId, source),
     );
     this.server.registerRoutes(new DataRoutes(this.paginationHelper, this.dbManager, this.sessionManager, this.sseBroadcaster, this, this.startTime));
+    this.server.registerRoutes(new AdvisorRoutes(this.paginationHelper, this.dbManager, this.sessionEventBroadcaster));
     this.server.registerRoutes(new SettingsRoutes(this.settingsManager));
     this.server.registerRoutes(new LogsRoutes());
     this.server.registerRoutes(new MemoryRoutes(this.dbManager, 'claude-mem'));
+    this.server.registerRoutes(new DedupRoutes(this.dbManager));
     this.server.registerRoutes(new ServerV1Routes({
       getDatabase: () => this.dbManager.getConnection(),
+      backend: localStorageSettings.CLAUDE_MEM_DB_BACKEND,
+      getHelixTransport: async () => await this.dbManager.getHelixTransport(),
     }));
   }
 
@@ -412,6 +456,24 @@ export class WorkerService implements WorkerRef {
     this.detectPreviousShutdown();
 
     await startSupervisor();
+
+    // Reap children leaked by a previous run that died outside the graceful-
+    // shutdown path (crash, SIGKILL, or shutdown-deadline expiry). Must run
+    // before server.listen: with no hook traffic yet this run has registered
+    // nothing, so every live registry record except our own pid is a leak
+    // from a dead predecessor (issue #3175).
+    try {
+      const reaped = await reapLeakedProcesses(getSupervisor().getRegistry());
+      if (reaped > 0) {
+        logger.info('SYSTEM', 'Reaped processes leaked by previous worker run', { reaped });
+      }
+    } catch (error: unknown) {
+      if (error instanceof Error) {
+        logger.warn('SYSTEM', 'Leaked-process reap failed (non-blocking)', {}, error);
+      } else {
+        logger.warn('SYSTEM', 'Leaked-process reap failed (non-blocking, non-Error)', { error: String(error) });
+      }
+    }
 
     await this.server.listen(port, host);
 
@@ -526,6 +588,13 @@ export class WorkerService implements WorkerRef {
       this.server.registerRoutes(new CorpusRoutes(this.corpusStore, corpusBuilder, knowledgeAgent));
       logger.info('WORKER', 'CorpusRoutes registered');
 
+      // Cloud sync status endpoint. Registered late (SearchRoutes pattern)
+      // because it reads dbManager.getCloudSync(), which exists only after
+      // dbManager.initialize() above — and unconditionally, so an
+      // unconfigured install answers {configured: false} instead of 404.
+      this.server.registerRoutes(new CloudSyncRoutes(this.dbManager));
+      logger.info('WORKER', 'CloudSyncRoutes registered');
+
       this.initializationCompleteFlag = true;
       this.resolveInitialization();
       logger.info('SYSTEM', 'Core initialization complete (DB + search ready)');
@@ -590,12 +659,18 @@ export class WorkerService implements WorkerRef {
       await this.startTranscriptWatcher(settings);
 
       if (this.chromaMcpManager) {
-        ChromaSync.backfillAllProjects(this.dbManager.getSessionStore()).then(() => {
+        ChromaSync.backfillAllProjects(this.dbManager.getSessionStore(), this.dbManager.isMySQL()).then(() => {
           logger.info('CHROMA_SYNC', 'Backfill check complete for all projects');
         }).catch(error => {
           logger.error('CHROMA_SYNC', 'Backfill failed (non-blocking)', {}, error as Error);
         });
       }
+
+      // Cloud sync startup drain (non-blocking). The database is the queue:
+      // everything unsynced is simply `synced_at IS NULL`, so this one kick
+      // IS backfill, offline catch-up, and retry. Null when no token/user id
+      // is configured (DatabaseManager gates construction).
+      this.dbManager.getCloudSync()?.start();
 
       const mcpServerPath = path.join(__dirname, 'mcp-server.cjs');
       this.mcpReady = existsSync(mcpServerPath);
@@ -705,6 +780,239 @@ export class WorkerService implements WorkerRef {
       statePath,
       watches: transcriptConfig.watches.length
     });
+  }
+
+  private getActiveAgent(): ClaudeProvider | GeminiProvider | OpenRouterProvider {
+    if (isOpenRouterSelected() && isOpenRouterAvailable()) {
+      return this.openRouterAgent;
+    }
+    if (isGeminiSelected() && isGeminiAvailable()) {
+      return this.geminiAgent;
+    }
+    // DeepSeek reuses the Claude SDK agent; credentials are injected
+    // into the isolated env inside ClaudeProvider.query().
+    return this.sdkAgent;
+  }
+
+  /**
+   * Re-classify a raw error at the worker-service dispatch site using the
+   * active provider's classifier. Returns null when the provider classifier
+   * doesn't recognize the shape (caller falls back to default behavior).
+   *
+   * Most provider errors should already be classified at the provider
+   * boundary — this is a safety net for errors from inside the SDK that
+   * never round-tripped through fetch (e.g. Anthropic SDK exceptions).
+   */
+  private reclassifyAtDispatch(
+    error: unknown,
+    agent: ClaudeProvider | GeminiProvider | OpenRouterProvider
+  ): ClassifiedProviderError | null {
+    try {
+      if (agent instanceof ClaudeProvider) {
+        return classifyClaudeError(error);
+      }
+      if (agent instanceof GeminiProvider) {
+        // Without a status code we still want network/spawn detection.
+        return classifyGeminiError({ cause: error });
+      }
+      if (agent instanceof OpenRouterProvider) {
+        return classifyOpenRouterError({ cause: error });
+      }
+    } catch {
+      // If the classifier itself throws, fall back to unclassified.
+    }
+    return null;
+  }
+
+  private startSessionProcessor(
+    session: ReturnType<typeof this.sessionManager.getSession>,
+    source: string
+  ): void {
+    if (!session) return;
+
+    const sid = session.sessionDbId;
+    const agent = this.getActiveAgent();
+    const providerName = agent.constructor.name;
+
+    if (session.abortController.signal.aborted) {
+      logger.debug('SYSTEM', 'Replacing aborted AbortController before starting generator', {
+        sessionId: session.sessionDbId
+      });
+      session.abortController = new AbortController();
+    }
+
+    let hadUnrecoverableError = false;
+    let sessionFailed = false;
+
+    logger.info('SYSTEM', `Starting generator (${source}) using ${providerName}`, { sessionId: sid });
+
+    session.lastGeneratorActivity = Date.now();
+
+    session.generatorPromise = agent.startSession(session, this)
+      .catch(async (error: unknown) => {
+        const errorMessage = (error as Error)?.message || '';
+
+        // Dispatch on F4 ClassifiedProviderError.kind. Replaces the old
+        // string-matching allowlist (#2244). Already-classified errors
+        // propagate kind from the provider boundary; raw errors get
+        // re-classified here using provider-specific helpers based on the
+        // active agent.
+        const classified: ClassifiedProviderError | null = isClassified(error)
+          ? error
+          : this.reclassifyAtDispatch(error, agent);
+
+        // FOREIGN KEY constraint failures from SQLite are unrecoverable but
+        // not provider-specific; check before deferring to the classifier so
+        // FK failures don't get misclassified as transient and retry forever
+        // (per-provider classifiers don't recognize FK errors).
+        const isFkConstraintFailure = errorMessage.includes('FOREIGN KEY constraint failed');
+
+        const dispatchKind: ProviderErrorClass | null = isFkConstraintFailure
+          ? 'unrecoverable'
+          : (classified ? classified.kind : null);
+
+        if (dispatchKind === 'unrecoverable' || dispatchKind === 'auth_invalid' || dispatchKind === 'quota_exhausted') {
+          hadUnrecoverableError = true;
+          this.lastAiInteraction = {
+            timestamp: Date.now(),
+            success: false,
+            provider: providerName,
+            error: errorMessage,
+          };
+          const logLabel =
+            dispatchKind === 'auth_invalid' ? 'auth invalid' :
+            dispatchKind === 'quota_exhausted' ? 'quota exhausted' : 'unrecoverable';
+          logger.error('SDK', `Unrecoverable generator error (${logLabel}) - will NOT restart`, {
+            sessionId: session.sessionDbId,
+            project: session.project,
+            errorKind: dispatchKind,
+            errorMessage
+          });
+          return;
+        }
+
+        if (this.isSessionTerminatedError(error)) {
+          logger.warn('SDK', 'SDK resume failed, falling back to standalone processing', {
+            sessionId: session.sessionDbId,
+            project: session.project,
+            reason: error instanceof Error ? error.message : String(error)
+          });
+          return this.runFallbackForTerminatedSession(session, error);
+        }
+
+        const staleResumePatterns = ['aborted by user', 'No conversation found'];
+        if (staleResumePatterns.some(p => errorMessage.includes(p))
+            && session.memorySessionId) {
+          logger.warn('SDK', 'Detected stale resume failure, clearing memorySessionId for fresh start', {
+            sessionId: session.sessionDbId,
+            memorySessionId: session.memorySessionId,
+            errorMessage
+          });
+          this.dbManager.getSessionStore().updateMemorySessionId(session.sessionDbId, null);
+          session.memorySessionId = null;
+          session.forceInit = true;
+        }
+        logger.error('SDK', 'Session generator failed', {
+          sessionId: session.sessionDbId,
+          project: session.project,
+          provider: providerName
+        }, error as Error);
+        sessionFailed = true;
+        this.lastAiInteraction = {
+          timestamp: Date.now(),
+          success: false,
+          provider: providerName,
+          error: errorMessage,
+        };
+        throw error;
+      })
+      .finally(async () => {
+        if (!sessionFailed && !hadUnrecoverableError) {
+          this.lastAiInteraction = {
+            timestamp: Date.now(),
+            success: true,
+            provider: providerName,
+          };
+        }
+
+        // Translate worker-service-specific error flags into the canonical reason enum.
+        let reason = session.abortReason ?? null;
+        session.abortReason = null;
+        if (hadUnrecoverableError) reason = 'restart-guard';
+        if (session.idleTimedOut) {
+          session.idleTimedOut = false;
+          reason = reason ?? 'idle';
+        }
+
+        await handleGeneratorExit(session, reason, {
+          sessionManager: this.sessionManager,
+          completionHandler: this.completionHandler,
+          restartGenerator: (s, source) => this.startSessionProcessor(s, source),
+        });
+      });
+  }
+
+  private static readonly SESSION_TERMINATED_PATTERNS = [
+    'process aborted by user',
+    'processtransport',
+    'not ready for writing',
+    'session generator failed',
+    'claude code process',
+  ] as const;
+
+  private isSessionTerminatedError(error: unknown): boolean {
+    const msg = error instanceof Error ? error.message : String(error);
+    const normalized = msg.toLowerCase();
+    return WorkerService.SESSION_TERMINATED_PATTERNS.some(
+      pattern => normalized.includes(pattern)
+    );
+  }
+
+  private async runFallbackForTerminatedSession(
+    session: ReturnType<typeof this.sessionManager.getSession>,
+    _originalError: unknown
+  ): Promise<void> {
+    if (!session) return;
+
+    const sessionDbId = session.sessionDbId;
+
+    if (!session.memorySessionId) {
+      const syntheticId = `fallback-${sessionDbId}-${Date.now()}`;
+      session.memorySessionId = syntheticId;
+      this.dbManager.getSessionStore().updateMemorySessionId(sessionDbId, syntheticId);
+    }
+
+    if (isGeminiAvailable()) {
+      try {
+        await this.geminiAgent.startSession(session, this);
+        return;
+      } catch (e) {
+        if (e instanceof Error) {
+          logger.warn('WORKER', 'Fallback Gemini failed, trying OpenRouter', {
+            sessionId: sessionDbId,
+          });
+          logger.error('WORKER', 'Gemini fallback error detail', { sessionId: sessionDbId }, e);
+        } else {
+          logger.error('WORKER', 'Gemini fallback failed with non-Error', { sessionId: sessionDbId }, new Error(String(e)));
+        }
+      }
+    }
+
+    if (isOpenRouterAvailable()) {
+      try {
+        await this.openRouterAgent.startSession(session, this);
+        return;
+      } catch (e) {
+        if (e instanceof Error) {
+          logger.error('WORKER', 'Fallback OpenRouter failed, will abandon messages', { sessionId: sessionDbId }, e);
+        } else {
+          logger.error('WORKER', 'Fallback OpenRouter failed with non-Error, will abandon messages', { sessionId: sessionDbId }, new Error(String(e)));
+        }
+      }
+    }
+
+    await this.completionHandler.finalizeSession(sessionDbId);
+    this.sessionManager.removeSessionImmediate(sessionDbId);
   }
 
   private async terminateSession(sessionDbId: number, reason: string): Promise<void> {
@@ -857,6 +1165,7 @@ function runServerServiceCli(command: string, extraArgs: string[] = []): void {
 
   const child = spawn(process.execPath, [serverScript, command, ...extraArgs], {
     stdio: 'inherit',
+    windowsHide: true,
     // Strip host CLI bleed-through (CLAUDE_CODE_*, including EFFORT_LEVEL) and
     // Anthropic credentials before handing env to the spawned daemon. The
     // daemon re-reads its own credentials from ~/.claude-mem/.env. See
@@ -892,8 +1201,8 @@ function parseServerApiKeyOptions(args: string[]): Record<string, string> {
 }
 
 function openServerCommandDatabase(): Database {
-  ensureDir(DATA_DIR);
-  return openConfiguredSqliteDatabase(DB_PATH, { create: true, readwrite: true });
+  ensureDir(resolveDataDir());
+  return applySqliteBusyTimeout(new Database(resolveDbPath(), { create: true, readwrite: true }));
 }
 
 function runServerApiKeyCli(args: string[]): never {
@@ -1022,9 +1331,16 @@ async function main() {
       // pid's leftover) — never a live successor's (Phase 5).
       const stoppedPid = await getCurrentWorkerPid(port, 2000);
       await httpShutdown(port);
-      const freed = await waitForPortFree(port, getPlatformTimeout(15000));
+      let freed = await waitForPortFree(port, getPlatformTimeout(15000));
       if (!freed) {
         logger.warn('SYSTEM', 'Port did not free up after shutdown', { port });
+        const killedStaleOwner = await forceKillStaleWorkerPortOwners(port, stoppedPid);
+        if (killedStaleOwner) {
+          freed = await waitForPortFree(port, getPlatformTimeout(5000));
+          if (!freed) {
+            logger.warn('SYSTEM', 'Port still did not free up after force-killing stale worker owner', { port });
+          }
+        }
       }
       removePidFileIfOwner(stoppedPid);
       logger.info('SYSTEM', 'Worker stopped successfully');
@@ -1052,7 +1368,10 @@ async function main() {
         // handoff this CLI just triggered (and a CLI spawn would be a second
         // restart initiator — the disease this flow cures). Just verify the
         // successor.
-        const handoff = await verifyRestartedWorker(port, oldPid, packageVersion, getPlatformTimeout(30000));
+        const handoffVerifyTimeoutMs = process.platform === 'win32'
+          ? 30000
+          : getPlatformTimeout(30000);
+        const handoff = await verifyRestartedWorker(port, oldPid, packageVersion, handoffVerifyTimeoutMs);
         if (handoff.ok) {
           console.log(`Worker restart verified (pid: ${handoff.pid}, version: ${handoff.version})`);
           logger.info('SYSTEM', 'Worker restart verified', { pid: handoff.pid, version: handoff.version });
@@ -1076,9 +1395,19 @@ async function main() {
       // health responder, a worker (just not a verifiable successor) holds
       // the port — waiting for it to free would burn the full timeout for
       // nothing, so skip straight to verifying the current owner.
-      const restartFreed = handoffSawLiveWorker
-        ? false
-        : await waitForPortFree(port, getPlatformTimeout(15000));
+      let restartFreed = false;
+      if (!restartFreed && !handoffSawLiveWorker) {
+        const killedStaleOwner = await forceKillStaleWorkerPortOwners(port, oldPid);
+        if (killedStaleOwner) {
+          restartFreed = await waitForPortFree(port, getPlatformTimeout(5000));
+          if (!restartFreed) {
+            logger.warn('SYSTEM', 'Port still bound after force-killing stale worker owner during restart', { port });
+          }
+        }
+      }
+      if (!restartFreed && !handoffSawLiveWorker) {
+        restartFreed = await waitForPortFree(port, getPlatformTimeout(15000));
+      }
       // Prefer the marketplace-installed script so restart boots the
       // freshly-synced plugin, falling back to this script for dev trees /
       // CI where no marketplace copy exists.
@@ -1112,7 +1441,7 @@ async function main() {
             process.exit(1);
           }
           spawnedScript = restartScript;
-          logger.info('SYSTEM', 'Worker restart spawned (CLI fallback)', { pid: restartPid, script: restartScript });
+          logger.info('SYSTEM', 'Worker restart spawned (CLI fallback)', { pid: restartPid, script: restartScript, port });
           // Hold the lock until the spawned worker owns the port (the spawn
           // isn't "done" until then — same rule as the other gated
           // launchers); the longer verification below runs unlocked.
@@ -1129,7 +1458,7 @@ async function main() {
       // version, before the hard deadline — otherwise exit 1.
       const verification = await verifyRestartedWorker(port, oldPid, packageVersion, getPlatformTimeout(30000));
       if (!verification.ok) {
-        console.error(`Worker restart verification failed (old pid: ${oldPid ?? 'none'}, expected version: ${packageVersion}, spawned script: ${spawnedScript}); ${verification.lastObserved}${handoffDetail}`);
+        console.error(`Worker restart verification failed (old pid: ${oldPid ?? 'none'}, expected version: ${packageVersion}, spawned script: ${spawnedScript}, port: ${port}); ${verification.lastObserved}${handoffDetail}`);
         process.exit(1);
       }
       console.log(`Worker restart verified (pid: ${verification.pid}, version: ${verification.version})`);
@@ -1231,10 +1560,27 @@ async function main() {
       break;
     }
 
-    case 'antigravity-cli': {
-      const antigravitySubcommand = process.argv[3];
-      const antigravityResult = await handleAntigravityCliCommand(antigravitySubcommand, process.argv.slice(4));
-      process.exit(antigravityResult);
+    case 'transcript': {
+      // Transient CLI dispatch (watch / validate / init / ingest). The real
+      // ingest reaches the worker daemon over HTTP from inside runTranscriptCommand.
+      const subcommand = process.argv[3];
+      const transcriptResult = await runTranscriptCommand(subcommand, process.argv.slice(4));
+      process.exit(transcriptResult);
+      break;
+    }
+
+    case 'gemini-cli': {
+      const geminiSubcommand = process.argv[3];
+      const geminiResult = await handleGeminiCliCommand(geminiSubcommand, process.argv.slice(4));
+      process.exit(geminiResult);
+      break;
+    }
+
+    case 'kimi-code':
+    case 'kimi': {
+      const kimiSubcommand = process.argv[3];
+      const kimiResult = await handleKimiCodeCommand(kimiSubcommand, process.argv.slice(4));
+      process.exit(kimiResult);
       break;
     }
 
@@ -1248,7 +1594,7 @@ async function main() {
       const event = process.argv[4];
       if (!platform || !event) {
         console.error('Usage: claude-mem hook <platform> <event>');
-        console.error('Platforms: claude-code, codex, cursor, antigravity-cli, raw');
+        console.error('Platforms: claude-code, codex, cursor, gemini-cli, kimi-code, raw');
         console.error('Events: context, session-init, observation, summarize, user-message');
         process.exit(1);
       }
@@ -1347,21 +1693,19 @@ async function main() {
 
     case '--daemon':
     default: {
-      // Duplicate gate, ground truth FIRST (Phase 5): a live worker owns the
-      // port — the port cannot be faked by a stale or clobbered file. Exit 0:
-      // duplicate suppression is a success, not a failure.
-      if (await isPortInUse(port)) {
-        logger.info('SYSTEM', 'Port already in use, refusing to start duplicate', { port });
-        process.exit(0);
+      // Corporate proxy / custom CA: read ~/.claude-mem/.env and inject any
+      // declared proxy + CA env vars into process.env before any subprocess
+      // (chroma-mcp, SDK CLI, hook helpers) is spawned. Documented opt-in
+      // for users behind Zscaler-style TLS-intercepting corporate proxies.
+      try {
+        const applied = applyProxyAndCaFromEnvFile();
+        if (applied.length > 0) {
+          logger.info('SYSTEM', 'Applied corporate proxy/CA passthrough from ~/.claude-mem/.env', { keys: applied });
+        }
+      } catch (error) {
+        logger.warn('SYSTEM', 'Failed to apply proxy/CA passthrough from ~/.claude-mem/.env', {}, error instanceof Error ? error : new Error(String(error)));
       }
 
-      // PID file second, ADVISORY only: it covers a dying-but-still-alive
-      // predecessor whose port has already been released (so the port check
-      // above misses it) but whose owned PID file has not been deleted yet.
-      // It does NOT cover a just-spawned worker that hasn't bound the port:
-      // writePidFile runs after server.listen, so that worker has no file.
-      // The worker itself remains the sole writer of this file
-      // (writePidFile/touchPidFile stay as diagnostics).
       const existingPidInfo = readPidFile();
       if (verifyPidFileOwnership(existingPidInfo)) {
         logger.info('SYSTEM', 'Worker already running (PID alive), refusing to start duplicate', {
@@ -1438,6 +1782,9 @@ export function formatDependencyHealthHint(health: WorkerHealthSnapshot): string
     }
     if (status.dependency === 'uvx' && status.kind === 'vector_search_unavailable') {
       return 'uvx unavailable for vector search';
+    }
+    if (status.dependency === 'chroma' && status.kind === 'vector_search_unavailable') {
+      return 'Chroma unavailable for vector search';
     }
     return `${status.dependency}: ${status.kind}`;
   });

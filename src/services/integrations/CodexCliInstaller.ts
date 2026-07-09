@@ -87,6 +87,69 @@ function resolvePluginMarketplaceRoot(preferredRoot?: string): string {
   throw new Error('Could not locate a Codex marketplace root with .agents/plugins/marketplace.json and plugin/.codex-plugin/plugin.json. Run npx claude-mem@latest install from the package or repo root.');
 }
 
+function readCodexPluginVersion(marketplaceRoot: string): string {
+  const manifestPath = path.join(marketplaceRoot, 'plugin', '.codex-plugin', 'plugin.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf-8')) as { version?: unknown };
+  if (typeof manifest.version !== 'string' || manifest.version.length === 0) {
+    throw new Error(`Codex plugin manifest has no version: ${manifestPath}`);
+  }
+  return manifest.version;
+}
+
+export function resolveCodexPluginCacheDirectory(
+  marketplaceRoot: string,
+  codexDir: string = CODEX_DIR,
+): string {
+  return path.join(
+    codexDir,
+    'plugins',
+    'cache',
+    MARKETPLACE_NAME,
+    'claude-mem',
+    readCodexPluginVersion(marketplaceRoot),
+  );
+}
+
+type CodexPluginCacheInstallOptions = {
+  codexDir?: string;
+  runBestEffort?: typeof runCodexBestEffort;
+  ensureRuntime?: typeof ensureTreeSitterCliBinary;
+};
+
+export async function installCodexPluginCache(
+  marketplaceRoot: string,
+  options: CodexPluginCacheInstallOptions = {},
+): Promise<void> {
+  const runBestEffort = options.runBestEffort ?? runCodexBestEffort;
+  const ensureRuntime = options.ensureRuntime ?? ensureTreeSitterCliBinary;
+  const installed = runBestEffort(
+    ['plugin', 'add', CODEX_PLUGIN_ID],
+    'Installed plugin from the local Codex marketplace.',
+    'Could not install claude-mem from the local Codex marketplace',
+  );
+  if (!installed) {
+    throw new Error('Codex plugin cache could not be installed');
+  }
+
+  const codexCacheDir = resolveCodexPluginCacheDirectory(
+    marketplaceRoot,
+    options.codexDir,
+  );
+  await ensureRuntime(codexCacheDir);
+
+  // Write the install marker only after the runtime is provisioned, so
+  // `.install-version` is a truthful "runtime ready" signal rather than an
+  // optimistic one copied before `plugin add`. Without it, version-check.js
+  // emits a misleading "runtime not yet set up" hint for a working Codex cache.
+  writeInstallMarker(
+    codexCacheDir,
+    readCodexPluginVersion(marketplaceRoot),
+    getBunVersion() ?? '',
+    getUvVersion() ?? '',
+  );
+  console.log('  Smart-explore Tree-sitter runtime ready.');
+}
+
 function lookupCodexOnWindows(): string | null {
   let stdout: string;
   try {
@@ -158,18 +221,6 @@ function runCodex(args: string[]): void {
   if (result.status !== 0) {
     const exitCode = result.status ?? 'unknown';
     throw new Error(`codex ${args.join(' ')} failed with exit code ${exitCode}${stderr ? `: ${stderr}` : ''}`);
-  }
-}
-
-function runCodexBestEffort(args: string[], successMessage: string, failureMessage: string): boolean {
-  try {
-    runCodex(args);
-    console.log(`  ${successMessage}`);
-    return true;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn(`  ${failureMessage}: ${message}`);
-    return false;
   }
 }
 
@@ -452,7 +503,7 @@ export async function installCodexCli(marketplaceRootOverride?: string): Promise
   }
 
   try {
-    return performCodexInstall(marketplaceRootOverride);
+    return await performCodexInstall(marketplaceRootOverride);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`\nInstallation failed: ${message}`);
@@ -460,18 +511,22 @@ export async function installCodexCli(marketplaceRootOverride?: string): Promise
   }
 }
 
-function performCodexInstall(marketplaceRootOverride?: string): number {
-  assertCodexMarketplaceSupported();
-  const marketplaceRoot = resolvePluginMarketplaceRoot(marketplaceRootOverride);
+    console.log(`  Registering Codex plugin marketplace: ${marketplaceRoot}`);
+    registerCodexMarketplace(marketplaceRoot);
+    enableCodexPluginConfig();
+    runCodex(['plugin', 'add', CODEX_PLUGIN_ID]);
+    console.log('  Installed Codex plugin cache.');
+    if (!cleanupLegacyCodexAgentsMdContext()) {
+      console.warn(`  Native Codex hooks registered, but failed to remove legacy AGENTS.md context from ${CODEX_AGENTS_MD_PATH}.`);
+    }
+    if (!cleanupLegacyCodexTranscriptAgentsContext()) {
+      console.warn(`  Native Codex hooks registered, but failed to disable legacy transcript AGENTS.md context in ${CODEX_TRANSCRIPT_WATCH_CONFIG_PATH}.`);
+    }
 
   console.log(`  Registering Codex plugin marketplace: ${marketplaceRoot}`);
   registerCodexMarketplace(marketplaceRoot);
   enableCodexPluginConfig();
-  runCodexBestEffort(
-    ['plugin', 'marketplace', 'upgrade', MARKETPLACE_NAME],
-    'Refreshed Codex marketplace and installed plugin cache.',
-    'Could not refresh Codex marketplace cache; reinstall or upgrade claude-mem from /plugins if Codex still uses old MCP config',
-  );
+  await installCodexPluginCache(marketplaceRoot);
   if (!cleanupLegacyCodexAgentsMdContext()) {
     console.warn(`  Native Codex hooks registered, but failed to remove legacy AGENTS.md context from ${CODEX_AGENTS_MD_PATH}.`);
   }

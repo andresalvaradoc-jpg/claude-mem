@@ -42,7 +42,9 @@ export class MemoryRoutes extends BaseRouteHandler {
 
     const observation = {
       type: 'discovery',  // Use existing valid type
-      title: title || text.substring(0, 60).trim() + (text.length > 60 ? '...' : ''),
+      // A whitespace-only title is truthy but blank once trimmed; fall back to the text so we
+      // never hand storeObservation an empty title.
+      title: title?.trim() || text.substring(0, 60).trim() + (text.length > 60 ? '...' : ''),
       subtitle: 'Manual memory',
       facts: [] as string[],
       narrative: text,
@@ -65,6 +67,11 @@ export class MemoryRoutes extends BaseRouteHandler {
       project: targetProject,
       title: observation.title
     });
+
+    // Fire-and-forget cloud sync nudge — every local write must nudge
+    // (placed before the chroma branch so the chroma-disabled early return
+    // cannot skip it).
+    this.dbManager.getCloudSync()?.notify();
 
     if (!chromaSync) {
       logger.debug('CHROMA', 'ChromaDB sync skipped (chromaSync not available)', { id: result.id });

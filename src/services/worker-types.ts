@@ -22,22 +22,29 @@ export interface ActiveSession {
   earliestPendingTimestamp: number | null;  
   claimedMessageIds: number[];
   conversationHistory: ConversationMessage[];  
-  currentProvider: 'claude' | 'gemini' | 'openrouter' | null;
+  currentProvider: 'claude' | 'gemini' | 'openrouter' | 'agy-cli' | null;
   consecutiveRestarts: number;
   /**
-   * Legacy invalid-output counter. Ordinary non-XML observer output is now
-   * confirmed as a no-op and resets this to 0 so skip acknowledgements never
-   * accumulate respawn debt.
+   * Consecutive non-XML (idle/prose/poisoned) observer outputs. Reset to 0 on a
+   * valid parse. When it reaches the recovery threshold the SDK session is
+   * killed and respawned so a poisoned session can't wedge the pipeline at zero
+   * (plan-11, #2485).
    */
   consecutiveInvalidOutputs: number;
   forceInit?: boolean;
+  /**
+   * Backfill (#2690): this session is replaying a FINISHED transcript, so it
+   * uses historical prompt framing and paced one-observation-per-turn
+   * generation. In-memory only (set at queue time); live capture never sets it.
+   */
+  backfill?: boolean;
   idleTimedOut?: boolean;  
   lastGeneratorActivity: number;
   modelOverride?: string;
   lastSummaryStored?: boolean;
   pendingAgentId?: string | null;
   pendingAgentType?: string | null;
-  abortReason?: 'idle' | 'shutdown' | 'overflow' | 'restart-guard' | 'quota' | string | null;
+  abortReason?: 'idle' | 'shutdown' | 'overflow' | 'context-bound' | 'restart-guard' | 'quota' | string | null;
   respawnTimer?: ReturnType<typeof setTimeout>;
   /** When the latest compression prompt was dispatched to the model — telemetry compression_ms. */
   lastPromptSentAt?: number | null;
@@ -61,7 +68,7 @@ export interface ActiveSession {
 }
 
 export interface PendingMessage {
-  type: 'observation' | 'summarize';
+  type: 'observation' | 'summarize' | 'pre-compact';
   tool_name?: string;
   tool_input?: any;
   tool_response?: any;
@@ -71,6 +78,8 @@ export interface PendingMessage {
   agentId?: string;
   agentType?: string;
   toolUseId?: string;
+  fold_count?: number;
+  fold_window_seconds?: number;
 }
 
 export interface PendingMessageWithId extends PendingMessage {
@@ -79,6 +88,7 @@ export interface PendingMessageWithId extends PendingMessage {
 }
 
 export interface ObservationData {
+  backfill?: boolean;
   tool_name: string;
   tool_input: any;
   tool_response: any;
@@ -87,6 +97,12 @@ export interface ObservationData {
   agentId?: string;
   agentType?: string;
   toolUseId?: string;
+  // Pre-computed fold key over the RAW (pre-redaction) tool input. Set by
+  // shared.ingestObservation so that S2 (auto-redaction) and S3 (dedup-fold)
+  // can coexist without normalizing distinct secret-bearing calls onto the
+  // same redacted placeholder. If absent, SessionManager hashes the
+  // post-redaction tool_input as a fallback (single-feature usage).
+  foldKey?: string | null;
 }
 
 export interface SSEEvent {
@@ -147,11 +163,29 @@ export interface Summary {
 
 export interface UserPrompt {
   id: number;
-  content_session_id: string;  
-  project: string; 
+  content_session_id: string;
+  project: string;
   platform_source: string;
   prompt_number: number;
   prompt_text: string;
+  created_at: string;
+  created_at_epoch: number;
+}
+
+export interface AdvisorCall {
+  id: number;
+  session_db_id: number;
+  content_session_id: string;
+  project: string;
+  platform_source: string;
+  tool_use_id: string;
+  advisor_model: string | null;
+  cwd: string | null;
+  last_user_message: string | null;
+  transcript_path: string | null;
+  transcript_line_number: number | null;
+  advice: string;
+  occurred_at_epoch: number;
   created_at: string;
   created_at_epoch: number;
 }

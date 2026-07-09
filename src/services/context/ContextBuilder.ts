@@ -11,17 +11,23 @@ import type { ContextInput, ContextConfig, Observation, SessionSummary } from '.
 import { loadContextConfig } from './ContextConfigLoader.js';
 import { calculateTokenEconomics } from './TokenCalculator.js';
 import {
+  countObservationsByProjects,
+  countSummariesByProjects,
+  queryObservations,
   queryObservationsMulti,
   querySummariesMulti,
+  countObservationsByProjects,
+  countSummariesByProjects,
   getPriorSessionMessages,
   prepareSummariesForTimeline,
   buildTimeline,
   getFullObservationIds,
 } from './ObservationCompiler.js';
-import { renderHeader } from './sections/HeaderRenderer.js';
+import { renderHeader, getEnvironmentHint } from './sections/HeaderRenderer.js';
 import { renderTimeline } from './sections/TimelineRenderer.js';
 import { shouldShowSummary, renderSummaryFields } from './sections/SummaryRenderer.js';
 import { renderPreviouslySection, renderFooter } from './sections/FooterRenderer.js';
+import { renderMermaidFlow } from './sections/MermaidRenderer.js';
 import { renderAgentEmptyState } from './formatters/AgentFormatter.js';
 import { renderHumanEmptyState } from './formatters/HumanFormatter.js';
 
@@ -57,7 +63,27 @@ function initializeDatabase(): SessionStore | null {
 }
 
 function renderEmptyState(project: string, forHuman: boolean): string {
-  return forHuman ? renderHumanEmptyState(project) : renderAgentEmptyState(project);
+  const envHint = getEnvironmentHint(project);
+  const projectDisplay = envHint ? `${project} (${envHint})` : project;
+  return forHuman ? renderHumanEmptyState(projectDisplay) : renderAgentEmptyState(projectDisplay);
+}
+
+function isDreamProject(project: string): boolean {
+  return project.endsWith(':dream');
+}
+
+function rawProjectName(project: string): string {
+  return isDreamProject(project) ? project.slice(0, -':dream'.length) : project;
+}
+
+function getPrimaryContextProject(projects: string[], fallback: string): string {
+  const primary = [...projects].reverse().find(project => !isDreamProject(project)) ?? fallback;
+  return rawProjectName(primary);
+}
+
+export function getPrimaryContextProject(projects: string[], fallback: string): string {
+  const rawProjects = projects.filter((candidate) => !candidate.endsWith(':dream'));
+  return rawProjects[rawProjects.length - 1] ?? fallback;
 }
 
 function buildContextOutput(
@@ -72,8 +98,13 @@ function buildContextOutput(
   const output: string[] = [];
 
   const economics = calculateTokenEconomics(observations);
+  const mostRecentSummary = summaries[0];
 
   output.push(...renderHeader(project, economics, config, forHuman));
+
+  if (config.mermaidContext && !forHuman) {
+    output.push(...renderMermaidFlow(observations, mostRecentSummary));
+  }
 
   const displaySummaries = summaries.slice(0, config.sessionCount);
   const summariesForTimeline = prepareSummariesForTimeline(displaySummaries, summaries);
@@ -82,7 +113,6 @@ function buildContextOutput(
 
   output.push(...renderTimeline(timeline, fullObservationIds, config, cwd, forHuman));
 
-  const mostRecentSummary = summaries[0];
   const mostRecentObservation = observations[0];
 
   if (shouldShowSummary(config, mostRecentSummary, mostRecentObservation)) {
@@ -167,7 +197,7 @@ export async function generateContextWithStats(
   const context = getProjectContext(cwd);
 
   const projects = input?.projects?.length ? input.projects : context.allProjects;
-  const project = projects[projects.length - 1] ?? context.primary;
+  const project = getPrimaryContextProject(projects, context.primary);
 
   if (input?.full) {
     config.totalObservationCount = 999999;
@@ -180,12 +210,22 @@ export async function generateContextWithStats(
   }
 
   try {
-    const platformSource = input?.platformSource
-      ? normalizePlatformSource(input.platformSource)
-      : undefined;
-    const queryProjects = projects.length > 1 ? projects : [project];
-    const observations = queryObservationsMulti(db, queryProjects, config, platformSource);
-    const summaries = querySummariesMulti(db, queryProjects, config, platformSource);
+    const dreamProjects = projects.filter((candidate) => candidate.endsWith(':dream'));
+    const rawProjects = projects.filter((candidate) => !candidate.endsWith(':dream'));
+    const useDreamQueries = dreamProjects.length > 0 && (
+      countObservationsByProjects(db, dreamProjects) > 0 ||
+      countSummariesByProjects(db, dreamProjects) > 0
+    );
+    const queryProjects = useDreamQueries || rawProjects.length === 0 ? projects : rawProjects;
+    const useMultiQuery = queryProjects.length > 1;
+    const singleQueryProject = queryProjects[0] ?? project;
+
+    const observations = useMultiQuery
+      ? queryObservationsMulti(db, queryProjects, config)
+      : queryObservations(db, singleQueryProject, config);
+    const summaries = useMultiQuery
+      ? querySummariesMulti(db, queryProjects, config)
+      : querySummaries(db, singleQueryProject, config);
 
     if (observations.length === 0 && summaries.length === 0) {
       return { text: renderEmptyState(project, forHuman), stats: null };

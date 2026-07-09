@@ -7,7 +7,7 @@ import net from 'net';
 import { dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { parseArgs } from 'util';
-import { Server, type RouteHandler } from '../../services/server/Server.js';
+import { Server, type RouteHandler } from '../../shared/http/Server.js';
 import { paths } from '../../shared/paths.js';
 import { logger } from '../../utils/logger.js';
 import {
@@ -821,6 +821,7 @@ function spawnServerDaemon(port: number): number | undefined {
   const child = spawn(process.execPath, [scriptPath, '--daemon'], {
     detached: true,
     stdio: 'ignore',
+    windowsHide: true,
     // Strip host CLI bleed-through (CLAUDE_CODE_*, including EFFORT_LEVEL) and
     // Anthropic credentials before handing env to the detached daemon. The
     // daemon re-reads credentials from ~/.claude-mem/.env at SDK spawn time.

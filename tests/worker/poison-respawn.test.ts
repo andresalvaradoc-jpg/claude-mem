@@ -2,7 +2,6 @@ import { describe, it, expect, mock, beforeEach, afterEach, spyOn } from 'bun:te
 import { logger } from '../../src/utils/logger.js';
 import { SessionManager } from '../../src/services/worker/SessionManager.js';
 import { processAgentResponse } from '../../src/services/worker/agents/ResponseProcessor.js';
-import { handleGeneratorExit } from '../../src/services/worker/session/GeneratorExitHandler.js';
 import type { DatabaseManager } from '../../src/services/worker/DatabaseManager.js';
 import type { WorkerRef } from '../../src/services/worker/agents/types.js';
 
@@ -93,7 +92,7 @@ describe('observer invalid-output handling (Phase 3 recovery)', () => {
     expect(session.abortReason ?? null).toBeNull();
   });
 
-  it('repeated "No observations to record" acknowledgements confirm and never build respawn debt', async () => {
+  it('does not respawn on repeated prose/idle outputs', async () => {
     const sm = new SessionManager(makeDbManager());
     const session = sm.initializeSession(2, 'do the thing', 1);
     session.memorySessionId = 'mem-2';
@@ -123,9 +122,49 @@ describe('observer invalid-output handling (Phase 3 recovery)', () => {
     expect(session.claimedMessageIds).toEqual([]);
   });
 
-  it('pauses on weekly-limit quota prose and preserves claimed pending work', async () => {
-    const storeObservations = mock(() => ({ observationIds: [], summaryId: null, createdAtEpoch: 0 }));
-    const sm = new SessionManager(makeDbManager(storeObservations));
+  it('does not respawn on repeated recognized empty-result acknowledgements', async () => {
+    const sm = new SessionManager(makeDbManager());
+    const session = sm.initializeSession(4, 'do the thing', 1);
+    session.memorySessionId = 'mem-4';
+    session.consecutiveInvalidOutputs = INVALID_OUTPUT_RESPAWN_THRESHOLD - 1;
+
+    const respawnSpy = spyOn(sm, 'respawnPoisonedSession');
+
+    for (let i = 0; i < 5; i++) {
+      await processAgentResponse(
+        i % 2 === 0 ? 'Just some prose, no XML here.' : '',
+        session, makeDbManager(), sm, mockWorker, 0, null, 'TestAgent'
+      );
+    }
+    expect(respawnSpy).not.toHaveBeenCalled();
+    expect(session.consecutiveInvalidOutputs).toBe(0);
+  });
+
+  it('never respawns on benign idle / "nothing to record" outputs, no matter how many', async () => {
+    const sm = new SessionManager(makeDbManager());
+    const session = sm.initializeSession(4, 'do the thing', 1);
+    session.memorySessionId = 'mem-4';
+    await sm.queueObservation(4, {
+      tool_name: 'Read', tool_input: {}, tool_response: {}, prompt_number: 1, toolUseId: 'tu-b',
+    });
+
+    const respawnSpy = spyOn(sm, 'respawnPoisonedSession');
+
+    // Far more than the threshold: a healthy session with nothing memory-worthy
+    // must keep returning benign skips without ever being killed/respawned.
+    for (let i = 0; i < INVALID_OUTPUT_RESPAWN_THRESHOLD + 3; i++) {
+      await processAgentResponse(
+        i % 2 === 0 ? 'No observations to record.' : '',
+        session, makeDbManager(), sm, mockWorker, 0, null, 'TestAgent'
+      );
+    }
+
+    expect(respawnSpy).not.toHaveBeenCalled();
+    expect(session.consecutiveInvalidOutputs).toBe(0);
+  });
+
+  it('respawnPoisonedSession preserves the buffer and resets context', async () => {
+    const sm = new SessionManager(makeDbManager());
     const session = sm.initializeSession(3, 'do the thing', 1);
     session.memorySessionId = 'mem-3';
     session.consecutiveInvalidOutputs = 2;

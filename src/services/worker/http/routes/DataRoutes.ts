@@ -4,7 +4,8 @@ import { z } from 'zod';
 import path from 'path';
 import { readFileSync, statSync, existsSync } from 'fs';
 import { logger } from '../../../../utils/logger.js';
-import { getPackageRoot, paths } from '../../../../shared/paths.js';
+import { getPackageRoot, paths, USER_SETTINGS_PATH } from '../../../../shared/paths.js';
+import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
 import { getWorkerPort } from '../../../../shared/worker-utils.js';
 import { PaginationHelper } from '../../PaginationHelper.js';
 import { DatabaseManager } from '../../DatabaseManager.js';
@@ -14,9 +15,11 @@ import type { WorkerService } from '../../../worker-service.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { validateBody } from '../middleware/validateBody.js';
 import { normalizePlatformSource } from '../../../../shared/platform-source.js';
+import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
 import { getObservationsByFilePath } from '../../../sqlite/observations/get.js';
 import { getFirstObservationCreatedAt } from '../../../sqlite/observations/recent.js';
 import { getUptimeSeconds } from '../../../../shared/uptime.js';
+import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
 
 const integerArrayLike = z.preprocess((value) => {
   if (Array.isArray(value)) return value;
@@ -59,6 +62,10 @@ const sdkSessionsBatchSchema = z.object({
   memorySessionIds: stringArrayLike,
 }).passthrough();
 
+const dismissObservationSchema = z.object({
+  reason: z.string().optional(),
+}).passthrough();
+
 const importSchema = z.object({
   sessions: z.array(z.unknown()).optional(),
   summaries: z.array(z.unknown()).optional(),
@@ -86,10 +93,21 @@ export class DataRoutes extends BaseRouteHandler {
     app.get('/api/observation/:id', this.handleGetObservationById.bind(this));
     app.get('/api/observations/by-file', this.handleGetObservationsByFile.bind(this));
     app.post('/api/observations/batch', validateBody(observationsBatchSchema), this.handleGetObservationsByIds.bind(this));
+    // Reversible dismiss: hide an observation from proactive surfacing without
+    // deleting it. WRITE-gated by CLAUDE_MEM_ALLOW_DISMISS (default off); the
+    // read-side filter that honors these rows is unconditional.
+    app.post('/api/observations/:id/dismiss', this.handleDismissObservation.bind(this));
+    app.delete('/api/observations/:id/dismiss', this.handleUndismissObservation.bind(this));
     app.get('/api/session/:id', this.handleGetSessionById.bind(this));
     app.post('/api/sdk-sessions/batch', validateBody(sdkSessionsBatchSchema), this.handleGetSdkSessionsByIds.bind(this));
     app.get('/api/prompt/:id', this.handleGetPromptById.bind(this));
 
+    // Delete by ID endpoints
+    app.delete('/api/observation/:id', this.handleDeleteObservation.bind(this));
+    app.delete('/api/summary/:id', this.handleDeleteSummary.bind(this));
+    app.delete('/api/prompt/:id', this.handleDeletePrompt.bind(this));
+
+    // Metadata endpoints
     app.get('/api/stats', this.handleGetStats.bind(this));
     app.get('/api/projects', this.handleGetProjects.bind(this));
 
@@ -98,21 +116,21 @@ export class DataRoutes extends BaseRouteHandler {
     app.post('/api/import', validateBody(importSchema), this.handleImport.bind(this));
   }
 
-  private handleGetObservations = this.wrapHandler((req: Request, res: Response): void => {
+  private handleGetObservations = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const { offset, limit, project, platformSource } = this.parsePaginationParams(req);
-    const result = this.paginationHelper.getObservations(offset, limit, project, platformSource);
+    const result = await this.paginationHelper.getObservations(offset, limit, project, platformSource);
     res.json(result);
   });
 
-  private handleGetSummaries = this.wrapHandler((req: Request, res: Response): void => {
+  private handleGetSummaries = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const { offset, limit, project, platformSource } = this.parsePaginationParams(req);
-    const result = this.paginationHelper.getSummaries(offset, limit, project, platformSource);
+    const result = await this.paginationHelper.getSummaries(offset, limit, project, platformSource);
     res.json(result);
   });
 
-  private handleGetPrompts = this.wrapHandler((req: Request, res: Response): void => {
+  private handleGetPrompts = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const { offset, limit, project, platformSource } = this.parsePaginationParams(req);
-    const result = this.paginationHelper.getPrompts(offset, limit, project, platformSource);
+    const result = await this.paginationHelper.getPrompts(offset, limit, project, platformSource);
     res.json(result);
   });
 
@@ -172,6 +190,72 @@ export class DataRoutes extends BaseRouteHandler {
     res.json(observations);
   });
 
+  // POST /api/observations/:id/dismiss — mark an observation dismissed so it
+  // stops surfacing proactively (banner / search / session-start) without
+  // deleting it. Idempotent. WRITE-gated behind CLAUDE_MEM_ALLOW_DISMISS.
+  private handleDismissObservation = this.wrapHandler((req: Request, res: Response): void => {
+    if (!this.dismissEnabled(res)) return;
+
+    const id = this.parseIntParam(req, res, 'id');
+    if (id === null) return;
+
+    const store = this.dbManager.getSessionStore();
+    const platformSource = this.getOptionalPlatformSourceFromRequest(req);
+
+    // observation_feedback.observation_id is an enforced FK; verify the
+    // observation exists first so a bad id yields a clean 404 rather than a
+    // foreign-key 500. Mirrors handleGetObservationById.
+    const observation = store.getObservationById(id, platformSource);
+    if (!observation) {
+      this.notFound(res, `Observation #${id} not found`);
+      return;
+    }
+
+    const reason = DataRoutes.firstString(req.body?.reason);
+    store.dismissObservation(id, reason);
+
+    res.json({ success: true, id, dismissed: true });
+  });
+
+  // DELETE /api/observations/:id/dismiss — reverse a dismiss. No-op when the
+  // observation was never dismissed. WRITE-gated behind CLAUDE_MEM_ALLOW_DISMISS.
+  private handleUndismissObservation = this.wrapHandler((req: Request, res: Response): void => {
+    if (!this.dismissEnabled(res)) return;
+
+    const id = this.parseIntParam(req, res, 'id');
+    if (id === null) return;
+
+    const store = this.dbManager.getSessionStore();
+    const platformSource = this.getOptionalPlatformSourceFromRequest(req);
+
+    // Mirror the POST existence check: without it, a caller with a different
+    // x-platform-source could undismiss an observation outside its platform
+    // scope by id and make it surface again there (greptile P1).
+    const observation = store.getObservationById(id, platformSource);
+    if (!observation) {
+      this.notFound(res, `Observation #${id} not found`);
+      return;
+    }
+
+    store.undismissObservation(id);
+
+    res.json({ success: true, id, dismissed: false });
+  });
+
+  // Shared gate for the dismiss WRITE endpoints. Returns false and writes a
+  // clear 403 when the feature is disabled (the default). The read-side filter
+  // is unconditional and unaffected by this setting.
+  private dismissEnabled(res: Response): boolean {
+    if (SettingsDefaultsManager.get('CLAUDE_MEM_ALLOW_DISMISS') === 'true') {
+      return true;
+    }
+    res.status(403).json({
+      error: 'Observation dismiss is disabled. Set CLAUDE_MEM_ALLOW_DISMISS=true to enable.',
+      code: 'DISMISS_DISABLED',
+    });
+    return false;
+  }
+
   private handleGetSessionById = this.wrapHandler((req: Request, res: Response): void => {
     const id = this.parseIntParam(req, res, 'id');
     if (id === null) return;
@@ -214,23 +298,51 @@ export class DataRoutes extends BaseRouteHandler {
     res.json(prompts[0]);
   });
 
-  private handleGetStats = this.wrapHandler((req: Request, res: Response): void => {
+  private handleGetStats = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const db = this.dbManager.getSessionStore().db;
+    const databaseType = this.dbManager.getDatabaseType();
 
     const packageRoot = getPackageRoot();
     const packageJsonPath = path.join(packageRoot, 'package.json');
     const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf-8'));
     const version = packageJson.version;
 
-    const totalObservations = db.prepare('SELECT COUNT(*) as count FROM observations').get() as { count: number };
-    const totalSessions = db.prepare('SELECT COUNT(*) as count FROM sdk_sessions').get() as { count: number };
-    const totalSummaries = db.prepare('SELECT COUNT(*) as count FROM session_summaries').get() as { count: number };
-    const firstObservationAt = getFirstObservationCreatedAt(db);
+    let totalObservations: { count: number };
+    let totalSessions: { count: number };
+    let totalSummaries: { count: number };
 
-    const dbPath = paths.database();
-    let dbSize = 0;
-    if (existsSync(dbPath)) {
-      dbSize = statSync(dbPath).size;
+    if (databaseType === 'mysql') {
+      totalObservations = await db.prepare('SELECT COUNT(*) as count FROM observations').get() as { count: number };
+      totalSessions = await db.prepare('SELECT COUNT(*) as count FROM sdk_sessions').get() as { count: number };
+      totalSummaries = await db.prepare('SELECT COUNT(*) as count FROM session_summaries').get() as { count: number };
+    } else {
+      totalObservations = db.prepare('SELECT COUNT(*) as count FROM observations').get() as { count: number };
+      totalSessions = db.prepare('SELECT COUNT(*) as count FROM sdk_sessions').get() as { count: number };
+      totalSummaries = db.prepare('SELECT COUNT(*) as count FROM session_summaries').get() as { count: number };
+    }
+
+    let dbPath: string;
+    let dbSize: number;
+
+    if (databaseType === 'mysql') {
+      const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+      dbPath = `mysql://${settings.CLAUDE_MEM_MYSQL_HOST}:${settings.CLAUDE_MEM_MYSQL_PORT}/${settings.CLAUDE_MEM_MYSQL_DATABASE}`;
+      try {
+        const sizeResult = await db.prepare(`
+          SELECT SUM(data_length + index_length) as size
+          FROM information_schema.tables
+          WHERE table_schema = ?
+        `).get(settings.CLAUDE_MEM_MYSQL_DATABASE) as { size: number } | undefined;
+        dbSize = sizeResult?.size || 0;
+      } catch {
+        dbSize = 0;
+      }
+    } else {
+      dbPath = paths.database();
+      dbSize = 0;
+      if (existsSync(dbPath)) {
+        dbSize = statSync(dbPath).size;
+      }
     }
 
     const uptime = getUptimeSeconds(this.startTime);
@@ -250,13 +362,12 @@ export class DataRoutes extends BaseRouteHandler {
         size: dbSize,
         observations: totalObservations.count,
         sessions: totalSessions.count,
-        summaries: totalSummaries.count,
-        firstObservationAt
+        summaries: totalSummaries.count
       }
     });
   });
 
-  private handleGetProjects = this.wrapHandler((req: Request, res: Response): void => {
+  private handleGetProjects = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const store = this.dbManager.getSessionStore();
     const platformSource = this.getOptionalPlatformSourceFromRequest(req);
 
@@ -270,7 +381,7 @@ export class DataRoutes extends BaseRouteHandler {
       return;
     }
 
-    res.json(store.getProjectCatalog());
+    res.json(await store.getProjectCatalog());
   });
 
   private handleGetProcessingStatus = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
@@ -286,6 +397,10 @@ export class DataRoutes extends BaseRouteHandler {
     const platformSource = this.getOptionalPlatformSourceFromRequest(req);
 
     return { offset, limit, project, platformSource };
+  }
+
+  private isDismissEnabled(): boolean {
+    return SettingsDefaultsManager.get('CLAUDE_MEM_ALLOW_DISMISS').trim().toLowerCase() === 'true';
   }
 
   private handleImport = this.wrapHandler((req: Request, res: Response): void => {
@@ -361,10 +476,6 @@ export class DataRoutes extends BaseRouteHandler {
       const chromaSync = this.dbManager.getChromaSync();
       if (chromaSync && importedObservations.length > 0) {
         const CHROMA_SYNC_CONCURRENCY = 8;
-        const safeParseJson = (val: string | null): string[] => {
-          if (!val) return [];
-          try { return JSON.parse(val); } catch { return []; }
-        };
 
         const syncOne = async ({ id, obs }: { id: number; obs: any }) => {
           const sourceRow = store.db.prepare(`
@@ -380,11 +491,11 @@ export class DataRoutes extends BaseRouteHandler {
             type: obs.type || 'discovery',
             title: obs.title || null,
             subtitle: obs.subtitle || null,
-            facts: safeParseJson(obs.facts),
+            facts: parseJsonArrayColumn(obs.facts),
             narrative: obs.narrative || null,
-            concepts: safeParseJson(obs.concepts),
-            files_read: safeParseJson(obs.files_read),
-            files_modified: safeParseJson(obs.files_modified),
+            concepts: parseJsonArrayColumn(obs.concepts),
+            files_read: parseJsonArrayColumn(obs.files_read),
+            files_modified: parseJsonArrayColumn(obs.files_modified),
           };
 
           await chromaSync.syncObservation(

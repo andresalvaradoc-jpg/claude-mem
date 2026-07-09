@@ -4,7 +4,8 @@ import type { ActiveSession, PendingMessage, PendingMessageWithId, ObservationDa
 import { SessionMessageBuffer } from './SessionMessageBuffer.js';
 import { getSdkProcessForSession, ensureSdkProcessExit } from '../../supervisor/process-registry.js';
 import { getSupervisor } from '../../supervisor/index.js';
-import { telemetryBuffer } from '../telemetry/buffer.js';
+import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
+import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 
 export class SessionManager {
   private dbManager: DatabaseManager;
@@ -52,7 +53,7 @@ export class SessionManager {
         logger.debug('SESSION', 'Updating userPrompt for continuation', {
           sessionDbId,
           promptNumber,
-          oldPrompt: session.userPrompt.substring(0, 80),
+          oldPrompt: session.userPrompt?.substring(0, 80) ?? '',
           newPrompt: currentUserPrompt.substring(0, 80)
         });
         session.userPrompt = currentUserPrompt;
@@ -61,13 +62,17 @@ export class SessionManager {
         logger.debug('SESSION', 'No currentUserPrompt provided for existing session', {
           sessionDbId,
           promptNumber,
-          usingCachedPrompt: session.userPrompt.substring(0, 80)
+          usingCachedPrompt: session.userPrompt?.substring(0, 80) ?? ''
         });
       }
       return session;
     }
 
     const dbSession = this.dbManager.getSessionById(sessionDbId);
+    const selectedProvider = SettingsDefaultsManager.loadFromFile(paths.settings()).CLAUDE_MEM_PROVIDER;
+    const persistedAgyConversationId = selectedProvider === 'agy-cli'
+      ? dbSession.memory_session_id
+      : null;
 
     logger.debug('SESSION', 'Fetched session from database', {
       sessionDbId,
@@ -75,7 +80,12 @@ export class SessionManager {
       memory_session_id: dbSession.memory_session_id
     });
 
-    if (dbSession.memory_session_id) {
+    if (persistedAgyConversationId) {
+      logger.info('SESSION', 'Restoring persisted Agy CLI conversation after worker restart', {
+        sessionDbId,
+        memorySessionId: persistedAgyConversationId,
+      });
+    } else if (dbSession.memory_session_id) {
       logger.warn('SESSION', `Discarding stale memory_session_id from previous worker instance (Issue #817)`, {
         sessionDbId,
         staleMemorySessionId: dbSession.memory_session_id,
@@ -89,7 +99,7 @@ export class SessionManager {
       logger.debug('SESSION', 'No currentUserPrompt provided for new session, using database', {
         sessionDbId,
         promptNumber,
-        dbPrompt: dbSession.user_prompt.substring(0, 80)
+        dbPrompt: dbSession.user_prompt?.substring(0, 80) ?? ''
       });
     } else {
       logger.debug('SESSION', 'Initializing session with fresh userPrompt', {
@@ -102,7 +112,9 @@ export class SessionManager {
     session = {
       sessionDbId,
       contentSessionId: dbSession.content_session_id,
-      memorySessionId: null,  // Always start fresh - SDK will capture new ID
+      // Claude SDK contexts die with the worker, but Agy conversations are
+      // durable Antigravity resources and can be resumed across restarts.
+      memorySessionId: persistedAgyConversationId,
       project: dbSession.project,
       platformSource: dbSession.platform_source,
       userPrompt,
@@ -123,12 +135,12 @@ export class SessionManager {
       pendingAgentType: null
     };
 
-    logger.debug('SESSION', 'Creating new session object (memorySessionId cleared to prevent stale resume)', {
+    logger.debug('SESSION', 'Creating new session object', {
       sessionDbId,
       contentSessionId: dbSession.content_session_id,
       dbMemorySessionId: dbSession.memory_session_id || '(none in DB)',
-      memorySessionId: '(cleared - will capture fresh from SDK)',
-      lastPromptNumber: promptNumber || this.dbManager.getSessionStore().getPromptNumberFromUserPrompts(dbSession.content_session_id, sessionDbId)
+      memorySessionId: persistedAgyConversationId ?? '(cleared - will capture fresh from provider)',
+      lastPromptNumber: promptNumber || this.dbManager.getSessionStore().getPromptNumberFromUserPrompts(dbSession.content_session_id)
     });
 
     this.sessions.set(sessionDbId, session);
@@ -148,10 +160,16 @@ export class SessionManager {
     return this.sessions.get(sessionDbId);
   }
 
-  async queueObservation(sessionDbId: number, data: ObservationData): Promise<void> {
+  async queueObservation(sessionDbId: number, data: ObservationData): Promise<QueueObservationResult> {
     let session = this.sessions.get(sessionDbId);
     if (!session) {
       session = this.initializeSession(sessionDbId);
+    }
+
+    // Backfill (#2690) is a session-level attribute: once any observation marks
+    // the session as backfill, generation uses historical framing + paced turns.
+    if (data.backfill) {
+      session.backfill = true;
     }
 
     const message: PendingMessage = {
@@ -166,18 +184,71 @@ export class SessionManager {
       toolUseId: data.toolUseId,
     };
 
-    const messageId = this.buffer.enqueue(sessionDbId, message);
-    const queueDepth = this.buffer.getPendingCount(sessionDbId);
-    const toolSummary = logger.formatTool(data.tool_name, data.tool_input);
-    if (messageId === 0) {
-      logger.debug('QUEUE', `DUP_SUPPRESSED | sessionDbId=${sessionDbId} | type=observation | tool=${toolSummary} | toolUseId=${data.toolUseId ?? 'null'} | depth=${queueDepth}`, {
-        sessionId: sessionDbId
-      });
-    } else {
-      logger.info('QUEUE', `ENQUEUED | sessionDbId=${sessionDbId} | messageId=${messageId} | type=observation | tool=${toolSummary} | depth=${queueDepth}`, {
-        sessionId: sessionDbId
+    const queue = this.getQueueEngine();
+
+    const dedupConfig = getDedupFoldConfig();
+    const foldStore = engineToFoldStore(queue);
+    if (dedupConfig.enabled && foldStore == null && !bullmqFoldWarned) {
+      bullmqFoldWarned = true;
+      logger.warn('DEDUP', 'fold is enabled but the queue engine does not support fold methods; fold will be skipped (likely bullmq backend)');
+    }
+    let foldKey: string | null = null;
+    if (foldStore) {
+      const decision = shouldFold(
+        {
+          tool_name: data.tool_name,
+          tool_input: typeof data.tool_input === 'string' ? safeParseJson(data.tool_input) : data.tool_input,
+          cwd: data.cwd,
+          agent_id: data.agentId,
+          created_at_epoch: Date.now(),
+        },
+        sessionDbId,
+        dedupConfig,
+        foldStore,
+        data.foldKey ?? undefined,
+      );
+
+      if (decision.fold) {
+        if (queue.bumpFoldCount) {
+          const { newCount } = queue.bumpFoldCount(decision.foldOntoRowId);
+          logger.debug('DEDUP', 'folded duplicate observation', undefined, {
+            rowId: decision.foldOntoRowId,
+            newCount,
+            toolName: data.tool_name,
+          });
+          return { folded: true };
+        }
+        logger.warn('DEDUP', `fold candidate found (rowId=${decision.foldOntoRowId}) but queue engine lacks bumpFoldCount; enqueueing as new observation`);
+      }
+
+      foldKey = decision.foldKey ?? null;
+    }
+
+    const foldWindowSeconds = foldStore ? dedupConfig.windowSeconds : null;
+
+    try {
+      const messageId = await queue.enqueue(sessionDbId, session.contentSessionId, message, foldKey, foldWindowSeconds);
+      const queueDepth = await queue.getPendingCount(sessionDbId);
+      const toolSummary = logger.formatTool(data.tool_name, data.tool_input);
+      if (messageId === 0) {
+        logger.debug('QUEUE', `DUP_SUPPRESSED | sessionDbId=${sessionDbId} | type=observation | tool=${toolSummary} | toolUseId=${data.toolUseId ?? 'null'} | depth=${queueDepth}`, {
+          sessionId: sessionDbId
+        });
+      } else {
+        logger.info('QUEUE', `ENQUEUED | sessionDbId=${sessionDbId} | messageId=${messageId} | type=observation | tool=${toolSummary} | depth=${queueDepth}`, {
+          sessionId: sessionDbId
+        });
+      }
+    } catch (error) {
+      const normalized = error instanceof Error ? error : new Error(String(error));
+      logger.info('QUEUE', 'enqueue failed; observation dropped', {
+        sessionId: sessionDbId,
+        tool: data.tool_name,
+        err: normalized.message
       });
     }
+
+    return { folded: false };
   }
 
   async queueSummarize(sessionDbId: number, lastAssistantMessage?: string): Promise<void> {
@@ -199,6 +270,29 @@ export class SessionManager {
       });
     } else {
       logger.info('QUEUE', `ENQUEUED | sessionDbId=${sessionDbId} | messageId=${messageId} | type=summarize | depth=${queueDepth}`, {
+        sessionId: sessionDbId
+      });
+    }
+  }
+
+  async queuePreCompact(sessionDbId: number): Promise<void> {
+    let session = this.sessions.get(sessionDbId);
+    if (!session) {
+      session = this.initializeSession(sessionDbId);
+    }
+
+    const message: PendingMessage = {
+      type: 'pre-compact'
+    };
+
+    const messageId = this.buffer.enqueue(sessionDbId, message);
+    const queueDepth = this.buffer.getPendingCount(sessionDbId);
+    if (messageId === 0) {
+      logger.debug('QUEUE', `DUP_SUPPRESSED | sessionDbId=${sessionDbId} | type=pre-compact | depth=${queueDepth}`, {
+        sessionId: sessionDbId
+      });
+    } else {
+      logger.info('QUEUE', `ENQUEUED | sessionDbId=${sessionDbId} | messageId=${messageId} | type=pre-compact | depth=${queueDepth}`, {
         sessionId: sessionDbId
       });
     }
@@ -228,6 +322,12 @@ export class SessionManager {
       session.earliestPendingTimestamp = null;
     }
     return confirmed;
+  }
+
+  getClaimedMessages(sessionDbId: number): PendingMessageWithId[] {
+    const session = this.sessions.get(sessionDbId);
+    const claimedIds = session?.claimedMessageIds ?? [];
+    return this.buffer.getMessagesByIds(sessionDbId, claimedIds);
   }
 
   async deleteSession(sessionDbId: number): Promise<void> {
@@ -341,6 +441,16 @@ export class SessionManager {
   }
 
   async *getMessageIterator(sessionDbId: number): AsyncIterableIterator<PendingMessageWithId> {
+    // Check worker mode - client mode does NOT process queue
+    const workerMode = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_WORKER_MODE;
+    if (workerMode === 'client') {
+      logger.info('SESSION', `CLIENT_MODE | sessionDbId=${sessionDbId} | skipping queue processing`, {
+        sessionDbId,
+        workerMode
+      });
+      return; // Empty iterator - client mode does not process queue
+    }
+
     let session = this.sessions.get(sessionDbId);
     if (!session) {
       session = this.initializeSession(sessionDbId);
@@ -376,4 +486,17 @@ export class SessionManager {
   getMessageBuffer(): SessionMessageBuffer {
     return this.buffer;
   }
+}
+
+function isHealthCheckedQueue(queue: InspectableObservationQueueEngine): queue is HealthCheckedObservationQueueEngine {
+  return 'getHealth' in queue && 'assertHealthy' in queue;
+}
+
+function engineToFoldStore(queue: InspectableObservationQueueEngine): FoldStoreLike | null {
+  if (typeof queue.findFoldCandidate !== 'function') return null;
+  const lookup = queue.findFoldCandidate.bind(queue);
+  return {
+    findFoldCandidate: (sessionDbId, foldKey, windowMs, now) =>
+      lookup(sessionDbId, foldKey, windowMs, now),
+  };
 }

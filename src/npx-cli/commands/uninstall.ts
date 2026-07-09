@@ -356,6 +356,14 @@ export async function runUninstallCommand(): Promise<void> {
   ]);
 
   const ideCleanups: Array<{ label: string; fn: () => Promise<number> | number }> = [
+    { label: 'Gemini CLI hooks', fn: async () => {
+      const { uninstallGeminiCliHooks } = await import('../../services/integrations/GeminiCliHooksInstaller.js');
+      return uninstallGeminiCliHooks();
+    }},
+    { label: 'Antigravity CLI hooks', fn: async () => {
+      const { uninstallAntigravityCliHooks } = await import('../../services/integrations/AntigravityCliHooksInstaller.js');
+      return uninstallAntigravityCliHooks();
+    }},
     { label: 'Windsurf hooks', fn: async () => {
       const { uninstallWindsurfHooks } = await import('../../services/integrations/WindsurfHooksInstaller.js');
       return uninstallWindsurfHooks();
@@ -375,6 +383,10 @@ export async function runUninstallCommand(): Promise<void> {
     { label: 'Antigravity CLI hooks + MCP', fn: async () => {
       const { uninstallAntigravityCliHooks } = await import('../../services/integrations/AntigravityCliHooksInstaller.js');
       return uninstallAntigravityCliHooks();
+    }},
+    { label: 'Kiro CLI integration', fn: async () => {
+      const { uninstallKiroCliIntegration } = await import('../../services/integrations/KiroCliInstaller.js');
+      return uninstallKiroCliIntegration();
     }},
   ];
 

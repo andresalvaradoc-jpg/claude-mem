@@ -5,7 +5,7 @@ import {
   ObservationSearchResult,
   SessionSummarySearchResult
 } from '../types.js';
-import { ChromaSync } from '../../../sync/ChromaSync.js';
+import type { VectorSync } from '../../../sync/VectorSync.js';
 import { SessionStore } from '../../../sqlite/SessionStore.js';
 import { SessionSearch } from '../../../sqlite/SessionSearch.js';
 import { logger } from '../../../../utils/logger.js';
@@ -13,7 +13,7 @@ import { normalizePlatformSource } from '../../../../shared/platform-source.js';
 
 export class HybridSearchStrategy {
   constructor(
-    private chromaSync: ChromaSync,
+    private chromaSync: VectorSync,
     private sessionStore: SessionStore,
     private sessionSearch: SessionSearch
   ) {}
@@ -26,8 +26,8 @@ export class HybridSearchStrategy {
     sessions: SessionSummarySearchResult[];
     usedChroma: boolean;
   }> {
-    const { limit = SEARCH_CONSTANTS.DEFAULT_LIMIT, project, platformSource, dateRange, orderBy } = options;
-    const filterOptions = { limit, project, platformSource, dateRange, orderBy };
+    const { limit = SEARCH_CONSTANTS.DEFAULT_LIMIT, project, platformSource, dateRange, orderBy, isFolder } = options;
+    const filterOptions = { limit, project, platformSource, dateRange, orderBy, isFolder };
 
     logger.debug('SEARCH', 'HybridSearchStrategy: findByFile', { filePath });
 
@@ -59,6 +59,12 @@ export class HybridSearchStrategy {
     const rankedIds = this.intersectWithRanking(metadataIds, chromaResults.ids);
 
     if (rankedIds.length > 0) {
+      for (const id of metadataIds) {
+        if (!rankedIds.includes(id)) {
+          rankedIds.push(id);
+        }
+      }
+
       const observations = this.sessionStore.getObservationsByIds(rankedIds, {
         orderBy: 'relevance',
         limit: options.limit,
@@ -70,15 +76,11 @@ export class HybridSearchStrategy {
       return { observations, sessions, usedChroma: true };
     }
 
-    if (options.platformSource) {
-      return {
-        observations: this.sortMetadataFallback(fallbackObservations, options.limit, options.orderBy),
-        sessions,
-        usedChroma: false
-      };
-    }
-
-    return { observations: [], sessions, usedChroma: false };
+    return {
+      observations: this.sortMetadataFallback(fallbackObservations, options.limit, options.orderBy),
+      sessions,
+      usedChroma: false
+    };
   }
 
   private sortMetadataFallback(

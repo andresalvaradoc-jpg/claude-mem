@@ -43,8 +43,22 @@ export function detectInstalledIDEs(): IDEInfo[] {
     {
       id: 'claude-code',
       label: 'Claude Code',
-      detected: isCommandInPath('claude'),
+      detected: isCommandInPath('claude') || isCommandInPath('claude-code'),
+      supported: true,
       hint: 'recommended',
+    },
+    {
+      id: 'gemini-cli',
+      label: 'Gemini CLI',
+      detected: existsSync(join(home, '.gemini')),
+      supported: true,
+    },
+    {
+      id: 'kimi-code',
+      label: 'Kimi Code CLI',
+      detected: existsSync(join(home, '.kimi-code')),
+      supported: true,
+      hint: 'hooks + MCP integration',
     },
     {
       id: 'opencode',
@@ -71,6 +85,15 @@ export function detectInstalledIDEs(): IDEInfo[] {
       hint: 'native hooks integration',
     },
     {
+      // Directory-only on purpose (matching gemini-cli/codex-cli): the
+      // installer requires ~/.kiro to exist, so detecting a PATH-only binary
+      // would offer an install that immediately fails.
+      id: 'kiro-cli',
+      label: 'Kiro CLI',
+      detected: existsSync(process.env.KIRO_HOME ?? join(home, '.kiro')),
+      hint: 'agent hooks + MCP integration',
+    },
+    {
       id: 'cursor',
       label: 'Cursor',
       detected: existsSync(join(home, '.cursor')),
@@ -87,6 +110,14 @@ export function detectInstalledIDEs(): IDEInfo[] {
       label: 'Antigravity',
       detected: existsSync(join(home, '.gemini', 'antigravity')) || isCommandInPath('agy'),
       hint: 'hooks + MCP integration',
+    },
+    {
+      id: 'antigravity-cli',
+      label: 'Antigravity CLI',
+      detected:
+        existsSync(join(home, '.gemini', 'antigravity-cli')) || isCommandInPath('agy'),
+      supported: true,
+      hint: 'hooks + context injection',
     },
     {
       id: 'goose',

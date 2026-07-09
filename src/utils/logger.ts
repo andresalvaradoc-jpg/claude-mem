@@ -15,11 +15,13 @@ export enum LogLevel {
 
 export type Component =
   | 'AGENTS_MD'
+  | 'AUTH'
   | 'BRANCH'
   | 'CHROMA'
   | 'CHROMA_MCP'
   | 'CHROMA_SYNC'
   | 'CLAUDE_MD'
+  | 'CLOUD_SYNC'
   | 'CONFIG'
   | 'CONSOLE'
   | 'CURSOR'
@@ -28,6 +30,7 @@ export type Component =
   | 'ENV'
   | 'FOLDER_INDEX'
   | 'GIT'
+  | 'HELIX'
   | 'HOOK'
   | 'HTTP'
   | 'IMPORT'
@@ -39,6 +42,7 @@ export type Component =
   | 'PROCESS'
   | 'PROJECT_NAME'
   | 'QUEUE'
+  | 'REDACT'
   | 'SDK'
   | 'SDK_SPAWN'
   | 'SEARCH'
@@ -49,6 +53,7 @@ export type Component =
   | 'SYSTEM'
   | 'TELEGRAM'
   | 'TRANSCRIPT'
+  | 'TRANSCRIPT_DEBUG'
   | 'WINDSURF'
   | 'WORKER';
 

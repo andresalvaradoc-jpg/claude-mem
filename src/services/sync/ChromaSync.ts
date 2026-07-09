@@ -2,38 +2,23 @@
 import { ChromaMcpManager } from './ChromaMcpManager.js';
 import { ChromaSyncState, ProjectWatermarks } from './ChromaSyncState.js';
 import { ParsedObservation, ParsedSummary } from '../../sdk/parser.js';
-// cmem-sdk: keep SessionStore + parseFileList off the SDK's import graph.
-// Both come from the SQLite layer (`bun:sqlite`). The SDK never calls the
-// SQLite-only methods of ChromaSync, so a TYPE-ONLY import is sufficient —
-// the value-level use (parseFileList(...)) is loaded lazily inside the
-// methods that need it. Plan §3 anti-pattern: do NOT add `bun:sqlite` to
-// the SDK bundle externals — fix the import chain.
+// cmem-sdk: SessionStore stays a TYPE-ONLY import — it pulls in `bun:sqlite`
+// and the SDK never calls the SQLite-only methods of ChromaSync.
 import type { SessionStore as SessionStoreType } from '../sqlite/SessionStore.js';
 import { logger } from '../../utils/logger.js';
 import { ChromaUnavailableError } from '../worker/search/errors.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
-import type * as SqliteFilesModule from '../sqlite/observations/files.js';
+// parseFileList is a pure helper (JSON.parse over a text column) — its import
+// chain (files.ts -> logger -> paths/hook-io) is `bun:sqlite`-free, so a plain
+// static import is safe for BOTH bundles. It was previously loaded via a lazy
+// createRequire('../sqlite/observations/files.js') on the mistaken assumption
+// that files.ts was SQLite-coupled; esbuild does not follow that dynamic
+// require, so the worker build emitted neither the inlined helper nor the
+// sidecar file, and the backfill path crashed at runtime with
+// `Cannot find module '../sqlite/observations/files.js'`. See #3126 / #3107.
+import { parseFileList } from '../sqlite/observations/files.js';
 
 type SessionStore = SessionStoreType;
-
-// Lazy CJS require so tsup (used by the cmem-sdk build) does not follow
-// these SQLite-coupled modules into the SDK bundle. Worker/Bun runtime
-// reaches them at first call; the SDK never calls the methods that
-// trigger these loads, so they never load in SDK consumers.
-const lazyCreateRequire = (): ((id: string) => unknown) => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const mod = require('module') as typeof import('module');
-  return mod.createRequire(import.meta.url);
-};
-
-let _filesHelper: typeof SqliteFilesModule | undefined;
-function loadFilesHelper(): typeof SqliteFilesModule {
-  if (!_filesHelper) {
-    const req = lazyCreateRequire();
-    _filesHelper = req('../sqlite/observations/files.js') as typeof SqliteFilesModule;
-  }
-  return _filesHelper;
-}
 
 // Exported for cmem-sdk Phase 6: the SDK builds ChromaDocument values from
 // Postgres observations (UUID id, content string, metadata bag) and calls
@@ -90,14 +75,33 @@ interface StoredUserPrompt {
   platform_source: string;
 }
 
+/**
+ * Helper: execute a prepared statement's .all() with sync/async dispatch.
+ * SQLite bun:sqlite returns rows synchronously; MySQL returns a Promise.
+ */
+async function stmtAll(db: any, isMySQL: boolean, sql: string, ...params: any[]): Promise<any[]> {
+  const stmt = db.prepare(sql);
+  return isMySQL ? await stmt.all(...params) : stmt.all(...params);
+}
+
+/**
+ * Helper: execute a prepared statement's .get() with sync/async dispatch.
+ */
+async function stmtGet(db: any, isMySQL: boolean, sql: string, ...params: any[]): Promise<any> {
+  const stmt = db.prepare(sql);
+  return isMySQL ? await stmt.get(...params) : stmt.get(...params);
+}
+
 export class ChromaSync {
   private project: string;
   private collectionName: string;
   private collectionCreated = false;
   private readonly BATCH_SIZE = 100;
+  private isMySQL: boolean;
 
-  constructor(project: string) {
+  constructor(project: string, isMySQL: boolean = false) {
     this.project = project;
+    this.isMySQL = isMySQL;
     const sanitized = project
       .replace(/[^a-zA-Z0-9._-]/g, '_')
       .replace(/[^a-zA-Z0-9]+$/, '');  
@@ -140,12 +144,8 @@ export class ChromaSync {
 
     const facts = obs.facts ? JSON.parse(obs.facts) : [];
     const concepts = obs.concepts ? JSON.parse(obs.concepts) : [];
-    // parseFileList is SQLite-shaped (`bun:sqlite` in the import chain) —
-    // resolve it through the deferred loader so this method stays out of
-    // the SDK bundle's import graph. Plan §3.
-    const filesHelper = loadFilesHelper();
-    const files_read = filesHelper.parseFileList(obs.files_read);
-    const files_modified = filesHelper.parseFileList(obs.files_modified);
+    const files_read = parseFileList(obs.files_read);
+    const files_modified = parseFileList(obs.files_modified);
 
     const baseMetadata: Record<string, string | number | null> = {
       sqlite_id: obs.id,
@@ -614,13 +614,19 @@ export class ChromaSync {
 
     await this.ensureCollectionExists();
 
-    const watermarks = ChromaSyncState.get(project);
+    const watermarks = ChromaSyncState.get(backfillProject);
+
+    const db = storeOverride ?? new (loadSessionStoreCtor())();
 
     try {
       await this.runBackfillPipeline(store, project, watermarks);
     } catch (error) {
       logger.error('CHROMA_SYNC', 'Backfill failed', { project }, error instanceof Error ? error : new Error(String(error)));
       throw new Error(`Backfill failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      if (!storeOverride) {
+        await db.close();
+      }
     }
   }
 
@@ -724,24 +730,20 @@ export class ChromaSync {
     db: SessionStore,
     backfillProject: string,
     watermark: number
-  ): Promise<number> {
-    const observations = db.db.prepare(`
-      SELECT
-        o.*,
-        COALESCE(NULLIF(s.platform_source, ''), 'claude') as platform_source
-      FROM observations o
-      LEFT JOIN sdk_sessions s ON s.memory_session_id = o.memory_session_id
-      WHERE o.project = ? AND o.id > ?
-      ORDER BY o.id ASC
-    `).all(backfillProject, watermark) as StoredObservation[];
+  ): Promise<ChromaDocument[]> {
+    const observations = await stmtAll(db.db, this.isMySQL, `
+      SELECT * FROM observations
+      WHERE project = ? AND id > ?
+      ORDER BY id ASC
+    `, backfillProject, watermark) as StoredObservation[];
 
     if (observations.length === 0) {
       return 0;
     }
 
-    const totalObsCount = db.db.prepare(`
+    const totalObsCount = await stmtGet(db.db, this.isMySQL, `
       SELECT COUNT(*) as count FROM observations WHERE project = ?
-    `).get(backfillProject) as { count: number };
+    `, backfillProject) as { count: number };
 
     logger.info('CHROMA_SYNC', 'Backfilling observations', {
       project: backfillProject,
@@ -757,24 +759,20 @@ export class ChromaSync {
     db: SessionStore,
     backfillProject: string,
     watermark: number
-  ): Promise<number> {
-    const summaries = db.db.prepare(`
-      SELECT
-        ss.*,
-        COALESCE(NULLIF(s.platform_source, ''), 'claude') as platform_source
-      FROM session_summaries ss
-      LEFT JOIN sdk_sessions s ON s.memory_session_id = ss.memory_session_id
-      WHERE ss.project = ? AND ss.id > ?
-      ORDER BY ss.id ASC
-    `).all(backfillProject, watermark) as StoredSummary[];
+  ): Promise<ChromaDocument[]> {
+    const summaries = await stmtAll(db.db, this.isMySQL, `
+      SELECT * FROM session_summaries
+      WHERE project = ? AND id > ?
+      ORDER BY id ASC
+    `, backfillProject, watermark) as StoredSummary[];
 
     if (summaries.length === 0) {
       return 0;
     }
 
-    const totalSummaryCount = db.db.prepare(`
+    const totalSummaryCount = await stmtGet(db.db, this.isMySQL, `
       SELECT COUNT(*) as count FROM session_summaries WHERE project = ?
-    `).get(backfillProject) as { count: number };
+    `, backfillProject) as { count: number };
 
     logger.info('CHROMA_SYNC', 'Backfilling summaries', {
       project: backfillProject,
@@ -790,8 +788,8 @@ export class ChromaSync {
     db: SessionStore,
     backfillProject: string,
     watermark: number
-  ): Promise<number> {
-    const prompts = db.db.prepare(`
+  ): Promise<ChromaDocument[]> {
+    const prompts = await stmtAll(db.db, this.isMySQL, `
       SELECT
         up.*,
         s.project,
@@ -801,18 +799,18 @@ export class ChromaSync {
       JOIN sdk_sessions s ON up.session_db_id = s.id
       WHERE s.project = ? AND up.id > ?
       ORDER BY up.id ASC
-    `).all(backfillProject, watermark) as StoredUserPrompt[];
+    `, backfillProject, watermark) as StoredUserPrompt[];
 
     if (prompts.length === 0) {
       return 0;
     }
 
-    const totalPromptCount = db.db.prepare(`
+    const totalPromptCount = await stmtGet(db.db, this.isMySQL, `
       SELECT COUNT(*) as count
       FROM user_prompts up
       JOIN sdk_sessions s ON up.session_db_id = s.id
       WHERE s.project = ?
-    `).get(backfillProject) as { count: number };
+    `, backfillProject) as { count: number };
 
     logger.info('CHROMA_SYNC', 'Backfilling user prompts', {
       project: backfillProject,
@@ -854,11 +852,11 @@ export class ChromaSync {
       if (isConnectionError) {
         this.collectionCreated = false;
         logger.error('CHROMA_SYNC', 'Connection lost during query',
-          { project: this.project, query }, error as Error);
+          { project: this.project, queryLength: query.length }, error as Error);
         throw new Error(`Chroma query failed - connection lost: ${errorMessage}`);
       }
 
-      logger.error('CHROMA_SYNC', 'Query failed', { project: this.project, query }, error as Error);
+      logger.error('CHROMA_SYNC', 'Query failed', { project: this.project, queryLength: query.length }, error as Error);
       throw error;
     }
 
@@ -925,19 +923,37 @@ export class ChromaSync {
    * to bound CPU and memory pressure from concurrent Chroma embedding operations.
    * A re-entrant guard prevents overlapping backfill runs from accumulating.
    */
-  static async backfillAllProjects(store: SessionStore): Promise<void> {
+  static async backfillAllProjects(storeOverride?: SessionStore, isMySQL: boolean = false): Promise<void> {
     if (ChromaSync.backfillInProgress) {
       logger.info('CHROMA_SYNC', 'Backfill already in progress, skipping duplicate run');
       return;
     }
 
-    const sync = new ChromaSync('claude-mem');
+    // Allocate first so a constructor throw cannot leave the guard stuck true
+    // and silently skip every subsequent backfill (CodeRabbit review on PR
+    // #2282). The guard only flips to true after both resources are alive,
+    // and the finally always clears it.
+    let db: SessionStore | undefined;
+    let sync: ChromaSync | undefined;
+    try {
+      db = storeOverride ?? new SessionStore();
+      sync = new ChromaSync('claude-mem', isMySQL);
+    } catch (error) {
+      logger.error('CHROMA_SYNC', 'Failed to initialize backfill resources',
+        {}, error instanceof Error ? error : new Error(String(error)));
+      // Best-effort cleanup if SessionStore allocated but ChromaSync threw.
+      if (db && !storeOverride) {
+        try { await db.close(); } catch { /* ignore */ }
+      }
+      throw error;
+    }
 
     ChromaSync.backfillInProgress = true;
     try {
-      const projects = store.db.prepare(
-        'SELECT DISTINCT project FROM observations WHERE project IS NOT NULL AND project != ?'
-      ).all('') as { project: string }[];
+      const projects = await stmtAll(db.db, isMySQL,
+        'SELECT DISTINCT project FROM observations WHERE project IS NOT NULL AND project != ?',
+        ''
+      ) as { project: string }[];
 
       logger.info('CHROMA_SYNC', `Backfill check for ${projects.length} projects`);
 
@@ -982,6 +998,18 @@ export class ChromaSync {
       }
     } finally {
       ChromaSync.backfillInProgress = false;
+      if (sync) {
+        try { await sync.close(); } catch (closeError) {
+          logger.debug('CHROMA_SYNC', 'sync.close() failed during backfill teardown',
+            {}, closeError instanceof Error ? closeError : new Error(String(closeError)));
+        }
+      }
+      if (!storeOverride && db) {
+        try { await db.close(); } catch (closeError) {
+          logger.debug('CHROMA_SYNC', 'db.close() failed during backfill teardown',
+            {}, closeError instanceof Error ? closeError : new Error(String(closeError)));
+        }
+      }
     }
   }
 

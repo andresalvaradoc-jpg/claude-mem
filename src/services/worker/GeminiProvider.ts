@@ -2,16 +2,21 @@
 import { DatabaseManager } from './DatabaseManager.js';
 import { SessionManager } from './SessionManager.js';
 import { logger } from '../../utils/logger.js';
+import { buildInitPrompt, buildObservationPrompt, buildSummaryPrompt, buildContinuationPrompt } from '../../sdk/prompts.js';
+import { getDedupFoldConfig } from './dedup-fold.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { getCredential } from '../../shared/EnvManager.js';
 import { USER_SETTINGS_PATH, paths } from '../../shared/paths.js';
-import { estimateTokens } from '../../shared/timeline-formatting.js';
+import { truncateConversationHistory } from './truncate-history.js';
 import type { ActiveSession, ConversationMessage } from '../worker-types.js';
 import { ClassifiedProviderError } from './provider-errors.js';
 import { withRetry, parseRetryAfterMs } from './retry.js';
 import { OpenAICompatibleProvider, type ProviderQueryResult } from './OpenAICompatibleProvider.js';
+import { truncateConversationHistory } from './truncate-history.js';
 
 const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1/models';
+const DEFAULT_MAX_CONTEXT_MESSAGES = 20;
+const DEFAULT_MAX_ESTIMATED_TOKENS = 100000;
 
 /**
  * Classify a Gemini fetch failure into ClassifiedProviderError. Called at
@@ -234,16 +239,115 @@ export class GeminiProvider extends OpenAICompatibleProvider<GeminiConfig> {
     return new Error('Gemini API key not configured. Set CLAUDE_MEM_GEMINI_API_KEY in settings or GEMINI_API_KEY environment variable.');
   }
 
-  protected estimateTokens(text: string): number {
-    return estimateTokens(text);
+  private async processObservationMessage(
+    session: ActiveSession,
+    message: { type: string; prompt_number?: number; tool_name?: string; tool_input?: unknown; tool_response?: unknown; cwd?: string; fold_count?: number; fold_window_seconds?: number },
+    worker: WorkerRef | undefined,
+    apiKey: string,
+    model: GeminiModel,
+    rateLimitingEnabled: boolean,
+    originalTimestamp: number | null,
+    lastCwd: string | undefined
+  ): Promise<void> {
+    if (message.prompt_number !== undefined) {
+      session.lastPromptNumber = message.prompt_number;
+    }
+
+    if (!session.memorySessionId) {
+      throw new Error('Cannot process observations: memorySessionId not yet captured. This session may need to be reinitialized.');
+    }
+
+    const obsPrompt = buildObservationPrompt({
+      id: 0,
+      tool_name: message.tool_name!,
+      tool_input: JSON.stringify(message.tool_input),
+      tool_output: JSON.stringify(message.tool_response),
+      created_at_epoch: originalTimestamp ?? Date.now(),
+      cwd: message.cwd,
+      fold_count: message.fold_count
+    }, { windowSeconds: message.fold_window_seconds ?? getDedupFoldConfig().windowSeconds });
+
+    session.conversationHistory.push({ role: 'user', content: obsPrompt });
+    const obsResponse = await this.queryGeminiMultiTurn(session.conversationHistory, apiKey, model, rateLimitingEnabled);
+
+    let tokensUsed = 0;
+    if (obsResponse.content) {
+      session.conversationHistory.push({ role: 'assistant', content: obsResponse.content });
+      tokensUsed = obsResponse.tokensUsed || 0;
+      session.cumulativeInputTokens += Math.floor(tokensUsed * 0.7);
+      session.cumulativeOutputTokens += Math.floor(tokensUsed * 0.3);
+    }
+
+    if (obsResponse.content) {
+      await processAgentResponse(obsResponse.content, session, this.dbManager, this.sessionManager, worker, tokensUsed, originalTimestamp, 'Gemini', lastCwd, model);
+    } else {
+      logger.warn('SDK', 'Empty Gemini observation response, leaving queue intact', {
+        sessionId: session.sessionDbId
+      });
+    }
   }
 
-  protected buildLastUsage(result: ProviderQueryResult): ActiveSession['lastUsage'] {
-    // Both sides or nothing: a backend reporting only one of the two counts
-    // must not produce a half-real event (input=0 → compression_ratio 0.0).
-    return typeof result.inputTokens === 'number' && typeof result.outputTokens === 'number'
-      ? { input: result.inputTokens, output: result.outputTokens }
-      : null;
+  private async processSummaryMessage(
+    session: ActiveSession,
+    message: { type: string; last_assistant_message?: string },
+    worker: WorkerRef | undefined,
+    apiKey: string,
+    model: GeminiModel,
+    rateLimitingEnabled: boolean,
+    mode: ModeConfig,
+    originalTimestamp: number | null,
+    lastCwd: string | undefined
+  ): Promise<void> {
+    if (!session.memorySessionId) {
+      throw new Error('Cannot process summary: memorySessionId not yet captured. This session may need to be reinitialized.');
+    }
+
+    const summaryPrompt = buildSummaryPrompt({
+      id: session.sessionDbId,
+      memory_session_id: session.memorySessionId,
+      project: session.project,
+      user_prompt: session.userPrompt,
+      last_assistant_message: message.last_assistant_message || ''
+    }, mode);
+
+    session.conversationHistory.push({ role: 'user', content: summaryPrompt });
+    const summaryResponse = await this.queryGeminiMultiTurn(session.conversationHistory, apiKey, model, rateLimitingEnabled);
+
+    let tokensUsed = 0;
+    if (summaryResponse.content) {
+      session.conversationHistory.push({ role: 'assistant', content: summaryResponse.content });
+      tokensUsed = summaryResponse.tokensUsed || 0;
+      session.cumulativeInputTokens += Math.floor(tokensUsed * 0.7);
+      session.cumulativeOutputTokens += Math.floor(tokensUsed * 0.3);
+    }
+
+    if (summaryResponse.content) {
+      await processAgentResponse(summaryResponse.content, session, this.dbManager, this.sessionManager, worker, tokensUsed, originalTimestamp, 'Gemini', lastCwd, model);
+    } else {
+      logger.warn('SDK', 'Empty Gemini summary response, leaving queue intact', {
+        sessionId: session.sessionDbId
+      });
+    }
+  }
+
+  private handleGeminiError(error: unknown, session: ActiveSession, _worker?: WorkerRef): never {
+    if (isAbortError(error)) {
+      logger.warn('SDK', 'Gemini agent aborted', { sessionId: session.sessionDbId });
+      throw error;
+    }
+
+    logger.failure('SDK', 'Gemini agent error', { sessionDbId: session.sessionDbId }, error instanceof Error ? error : new Error(String(error)));
+    throw error;
+  }
+
+  private truncateHistory(history: ConversationMessage[]): ConversationMessage[] {
+    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    const MAX_CONTEXT_MESSAGES = parseInt(settings.CLAUDE_MEM_GEMINI_MAX_CONTEXT_MESSAGES) || DEFAULT_MAX_CONTEXT_MESSAGES;
+    const MAX_ESTIMATED_TOKENS = parseInt(settings.CLAUDE_MEM_GEMINI_MAX_TOKENS) || DEFAULT_MAX_ESTIMATED_TOKENS;
+    return truncateConversationHistory(history, {
+      maxContextMessages: MAX_CONTEXT_MESSAGES,
+      maxEstimatedTokens: MAX_ESTIMATED_TOKENS,
+    });
   }
 
   private conversationToGeminiContents(history: ConversationMessage[]): GeminiContent[] {
@@ -322,11 +426,19 @@ export class GeminiProvider extends OpenAICompatibleProvider<GeminiConfig> {
     model: GeminiModel,
     rateLimitingEnabled: boolean
   ): Promise<ProviderQueryResult> {
-    const contents = this.conversationToGeminiContents(history);
-    const totalChars = history.reduce((sum, m) => sum + m.content.length, 0);
+    const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
+    const maxContextMessages = parseInt(settings.CLAUDE_MEM_GEMINI_MAX_CONTEXT_MESSAGES, 10) || DEFAULT_MAX_CONTEXT_MESSAGES;
+    const maxEstimatedTokens = parseInt(settings.CLAUDE_MEM_GEMINI_MAX_TOKENS, 10) || DEFAULT_MAX_ESTIMATED_TOKENS;
+    const truncatedHistory = truncateConversationHistory(history, {
+      maxContextMessages,
+      maxEstimatedTokens,
+      estimateTokens: (text) => this.estimateTokens(text ?? ''),
+    });
+    const contents = this.conversationToGeminiContents(truncatedHistory);
+    const totalChars = truncatedHistory.reduce((sum, m) => sum + m.content.length, 0);
 
     logger.debug('SDK', `Querying Gemini multi-turn (${model})`, {
-      turns: history.length,
+      turns: truncatedHistory.length,
       totalChars
     });
 

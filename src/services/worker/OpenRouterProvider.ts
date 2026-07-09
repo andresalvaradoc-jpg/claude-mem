@@ -1,6 +1,14 @@
 
+import { buildContinuationPrompt, buildInitPrompt, buildObservationPrompt, buildSummaryPrompt } from '../../sdk/prompts.js';
+import { getDedupFoldConfig } from './dedup-fold.js';
 import { getCredential } from '../../shared/EnvManager.js';
 import { resolveOpenRouterChatCompletionsUrl } from '../../shared/openrouter-base-url.js';
+import {
+  buildOpenRouterRequestBody,
+  parseOpenRouterExtraBody,
+  parseOpenRouterReasoningEffort,
+  type OpenRouterReasoningEffort,
+} from '../../shared/openrouter-request-settings.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { logger } from '../../utils/logger.js';
@@ -8,8 +16,9 @@ import type { ActiveSession, ConversationMessage } from '../worker-types.js';
 import { DatabaseManager } from './DatabaseManager.js';
 import { SessionManager } from './SessionManager.js';
 import { ClassifiedProviderError } from './provider-errors.js';
-import { withRetry, parseRetryAfterMs } from './retry.js';
-import { OpenAICompatibleProvider, type ProviderQueryResult } from './OpenAICompatibleProvider.js';
+import { withRetry } from './retry.js';
+import { estimateTokens } from '../../shared/timeline-formatting.js';
+import { truncateConversationHistory } from './truncate-history.js';
 
 /**
  * OpenAI-compatible client configuration.
@@ -94,8 +103,37 @@ export function classifyOpenRouterError(input: {
   );
 }
 
-const CHARS_PER_TOKEN_ESTIMATE = 4;
+const DEFAULT_MAX_CONTEXT_MESSAGES = 20;  
+const DEFAULT_MAX_ESTIMATED_TOKENS = 100000;  
 
+
+// ✅ ADDED: OpenRouter reasoning control
+const VALID_REASONING_EFFORTS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+] as const;
+
+type ReasoningEffort = typeof VALID_REASONING_EFFORTS[number];
+
+
+// ✅ ADDED: Reads CLAUDE_MEM_OPENROUTER_REASONING_EFFORT setting
+function getReasoningEffort(): ReasoningEffort | undefined {
+  const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+
+  const value = settings.CLAUDE_MEM_OPENROUTER_REASONING_EFFORT;
+
+  if (
+    typeof value === 'string' &&
+    VALID_REASONING_EFFORTS.includes(value as ReasoningEffort)
+  ) {
+    return value as ReasoningEffort;
+  }
+
+  return undefined;
+}
 interface OpenAIMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
@@ -134,6 +172,7 @@ interface OpenRouterConfig {
   apiUrl: string;
   siteUrl?: string;
   appName?: string;
+  extraBody?: Record<string, unknown>;
 }
 
 export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfig> {
@@ -159,24 +198,148 @@ export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfi
     session.endpointClass = config.apiUrl.includes('openrouter.ai') ? 'openrouter' : 'custom';
   }
 
-  protected estimateTokens(text: string): number {
-    return Math.ceil(text.length / CHARS_PER_TOKEN_ESTIMATE);
+  private async processOneMessage(
+    session: ActiveSession,
+    message: { _persistentId: number; agentId?: string | null; agentType?: string | null; type: 'observation' | 'summarize'; cwd?: string; prompt_number?: number; tool_name?: string; tool_input?: unknown; tool_response?: unknown; last_assistant_message?: string },
+    lastCwd: string | undefined,
+    apiKey: string,
+    model: string,
+    apiUrl: string,
+    siteUrl: string | undefined,
+    appName: string | undefined,
+    worker: WorkerRef | undefined,
+    mode: ModeConfig
+  ): Promise<string | undefined> {
+    this.prepareMessageMetadata(session, message);
+
+    if (message.cwd) {
+      lastCwd = message.cwd;
+    }
+    const originalTimestamp = session.earliestPendingTimestamp;
+
+    if (message.type === 'observation') {
+      await this.processObservationMessage(
+        session, message, originalTimestamp, lastCwd,
+        apiKey, model, apiUrl, siteUrl, appName, worker, mode
+      );
+    } else if (message.type === 'summarize') {
+      await this.processSummaryMessage(
+        session, message, originalTimestamp, lastCwd,
+        apiKey, model, apiUrl, siteUrl, appName, worker, mode
+      );
+    }
+
+    return lastCwd;
   }
 
-  /**
-   * Real usage only, both sides or nothing: a gateway that reports just one of
-   * prompt/completion tokens must not produce a half-real event (a lone
-   * completion count used to surface as tokens_input=0 → compression_ratio 0.0).
-   */
-  protected buildLastUsage(result: ProviderQueryResult): ActiveSession['lastUsage'] {
-    if (typeof result.inputTokens !== 'number' || typeof result.outputTokens !== 'number') {
-      return null;
+  private async processObservationMessage(
+    session: ActiveSession,
+    message: { prompt_number?: number; tool_name?: string; tool_input?: unknown; tool_response?: unknown; cwd?: string; fold_count?: number; fold_window_seconds?: number },
+    originalTimestamp: number | null,
+    lastCwd: string | undefined,
+    apiKey: string,
+    model: string,
+    apiUrl: string,
+    siteUrl: string | undefined,
+    appName: string | undefined,
+    worker: WorkerRef | undefined,
+    _mode: ModeConfig
+  ): Promise<void> {
+    if (message.prompt_number !== undefined) {
+      session.lastPromptNumber = message.prompt_number;
     }
-    return {
-      input: result.inputTokens,
-      output: result.outputTokens,
-      ...(typeof result.costUsd === 'number' ? { costUsd: result.costUsd } : {}),
-    };
+
+    if (!session.memorySessionId) {
+      throw new Error('Cannot process observations: memorySessionId not yet captured. This session may need to be reinitialized.');
+    }
+
+    const obsPrompt = buildObservationPrompt({
+      id: 0,
+      tool_name: message.tool_name!,
+      tool_input: JSON.stringify(message.tool_input),
+      tool_output: JSON.stringify(message.tool_response),
+      created_at_epoch: originalTimestamp ?? Date.now(),
+      cwd: message.cwd,
+      fold_count: message.fold_count
+    }, { windowSeconds: message.fold_window_seconds ?? getDedupFoldConfig().windowSeconds });
+
+    session.conversationHistory.push({ role: 'user', content: obsPrompt });
+    const obsResponse = await this.queryOpenRouterMultiTurn(session.conversationHistory, apiKey, model, apiUrl, siteUrl, appName);
+
+    let tokensUsed = 0;
+    if (obsResponse.content) {
+      session.conversationHistory.push({ role: 'assistant', content: obsResponse.content });
+      tokensUsed = obsResponse.tokensUsed || 0;
+      session.cumulativeInputTokens += Math.floor(tokensUsed * 0.7);
+      session.cumulativeOutputTokens += Math.floor(tokensUsed * 0.3);
+    }
+
+    await processAgentResponse(
+      obsResponse.content || '', session, this.dbManager, this.sessionManager,
+      worker, tokensUsed, originalTimestamp, 'OpenRouter', lastCwd, model
+    );
+  }
+
+  private async processSummaryMessage(
+    session: ActiveSession,
+    message: { last_assistant_message?: string },
+    originalTimestamp: number | null,
+    lastCwd: string | undefined,
+    apiKey: string,
+    model: string,
+    apiUrl: string,
+    siteUrl: string | undefined,
+    appName: string | undefined,
+    worker: WorkerRef | undefined,
+    mode: ModeConfig
+  ): Promise<void> {
+    if (!session.memorySessionId) {
+      throw new Error('Cannot process summary: memorySessionId not yet captured. This session may need to be reinitialized.');
+    }
+
+    const summaryPrompt = buildSummaryPrompt({
+      id: session.sessionDbId,
+      memory_session_id: session.memorySessionId,
+      project: session.project,
+      user_prompt: session.userPrompt,
+      last_assistant_message: message.last_assistant_message || ''
+    }, mode);
+
+    session.conversationHistory.push({ role: 'user', content: summaryPrompt });
+    const summaryResponse = await this.queryOpenRouterMultiTurn(session.conversationHistory, apiKey, model, apiUrl, siteUrl, appName);
+
+    let tokensUsed = 0;
+    if (summaryResponse.content) {
+      session.conversationHistory.push({ role: 'assistant', content: summaryResponse.content });
+      tokensUsed = summaryResponse.tokensUsed || 0;
+      session.cumulativeInputTokens += Math.floor(tokensUsed * 0.7);
+      session.cumulativeOutputTokens += Math.floor(tokensUsed * 0.3);
+    }
+
+    await processAgentResponse(
+      summaryResponse.content || '', session, this.dbManager, this.sessionManager,
+      worker, tokensUsed, originalTimestamp, 'OpenRouter', lastCwd, model
+    );
+  }
+
+  private async handleSessionError(error: unknown, session: ActiveSession, _worker?: WorkerRef): Promise<never> {
+    if (isAbortError(error)) {
+      logger.warn('SDK', 'OpenRouter agent aborted', { sessionId: session.sessionDbId });
+      throw error;
+    }
+
+    logger.failure('SDK', 'OpenRouter agent error', { sessionDbId: session.sessionDbId }, error instanceof Error ? error : new Error(String(error)));
+    throw error;
+  }
+
+  private truncateHistory(history: ConversationMessage[]): ConversationMessage[] {
+    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    const MAX_CONTEXT_MESSAGES = parseInt(settings.CLAUDE_MEM_OPENROUTER_MAX_CONTEXT_MESSAGES) || DEFAULT_MAX_CONTEXT_MESSAGES;
+    const MAX_ESTIMATED_TOKENS = parseInt(settings.CLAUDE_MEM_OPENROUTER_MAX_TOKENS) || DEFAULT_MAX_ESTIMATED_TOKENS;
+    return truncateConversationHistory(history, {
+      maxContextMessages: MAX_CONTEXT_MESSAGES,
+      maxEstimatedTokens: MAX_ESTIMATED_TOKENS,
+    });
   }
 
   private conversationToOpenAIMessages(history: ConversationMessage[]): OpenAIMessage[] {
@@ -187,41 +350,7 @@ export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfi
   }
 
   protected async query(history: ConversationMessage[], config: OpenRouterConfig): Promise<ProviderQueryResult> {
-    return this.queryOpenRouterMultiTurn(history, config.apiKey, config.model, config.apiUrl, config.siteUrl, config.appName);
-  }
-
-  /** POST the chat-completions request. Extracted so the retry try block stays narrow. */
-  private fetchChatCompletion(
-    apiUrl: string,
-    apiKey: string,
-    model: string,
-    messages: OpenAIMessage[],
-    siteUrl: string | undefined,
-    appName: string | undefined,
-    priorRequestId: string | null,
-    attemptSignal: AbortSignal
-  ): Promise<Response> {
-    return fetch(apiUrl, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'HTTP-Referer': siteUrl || 'https://github.com/thedotmack/claude-mem',
-        'X-Title': appName || 'claude-mem',
-        'Content-Type': 'application/json',
-        ...(priorRequestId ? { 'x-claude-mem-prior-request-id': priorRequestId } : {}),
-      },
-      body: JSON.stringify({
-        model,
-        messages,
-        temperature: 0.3,  // Lower temperature for structured extraction
-        max_tokens: 4096,
-        // Ask openrouter.ai for usage accounting (token counts + cost).
-        // Only sent to openrouter.ai — strict custom gateways may reject
-        // unknown body fields.
-        ...(apiUrl.includes('openrouter.ai') ? { usage: { include: true } } : {}),
-      }),
-      signal: attemptSignal,
-    });
+    return this.queryOpenRouterMultiTurn(history, config.apiKey, config.model, config.apiUrl, config.siteUrl, config.appName, config.extraBody);
   }
 
   private async queryOpenRouterMultiTurn(
@@ -230,14 +359,23 @@ export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfi
     model: string,
     apiUrl: string,
     siteUrl?: string,
-    appName?: string
+    appName?: string,
+    extraBody?: Record<string, unknown>,
   ): Promise<ProviderQueryResult> {
-    const messages = this.conversationToOpenAIMessages(history);
-    const totalChars = history.reduce((sum, m) => sum + m.content.length, 0);
-    const estimatedTokens = this.estimateTokens(history.map(m => m.content).join(''));
+    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    const maxContextMessages = parseInt(settings.CLAUDE_MEM_OPENROUTER_MAX_CONTEXT_MESSAGES, 10) || DEFAULT_MAX_CONTEXT_MESSAGES;
+    const maxEstimatedTokens = parseInt(settings.CLAUDE_MEM_OPENROUTER_MAX_TOKENS, 10) || DEFAULT_MAX_ESTIMATED_TOKENS;
+    const truncatedHistory = truncateConversationHistory(history, {
+      maxContextMessages,
+      maxEstimatedTokens,
+      estimateTokens: (text) => this.estimateTokens(text ?? ''),
+    });
+    const messages = this.conversationToOpenAIMessages(truncatedHistory);
+    const totalChars = truncatedHistory.reduce((sum, m) => sum + m.content.length, 0);
+    const estimatedTokens = estimateTokens(truncatedHistory.map(m => m.content).join(''));
 
     logger.debug('SDK', `Querying OpenRouter multi-turn (${model})`, {
-      turns: history.length,
+      turns: truncatedHistory.length,
       totalChars,
       estimatedTokens
     });
@@ -246,22 +384,62 @@ export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfi
 
     const data = await withRetry<OpenRouterResponse>(async (attemptSignal) => {
       let response: Response;
+
       try {
-        response = await this.fetchChatCompletion(apiUrl, apiKey, model, messages, siteUrl, appName, priorRequestId, attemptSignal);
+        response = await fetch(apiUrl, {
+          method: 'POST',
+
+          headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'HTTP-Referer': siteUrl || 'https://github.com/thedotmack/claude-mem',
+            'X-Title': appName || 'claude-mem',
+            'Content-Type': 'application/json',
+
+            ...(priorRequestId
+              ? { 'x-claude-mem-prior-request-id': priorRequestId }
+              : {}),
+          },
+
+          body: JSON.stringify({
+            model,
+            messages,
+
+            temperature: 0.3,
+
+            max_tokens: 4096,
+            // Ask openrouter.ai for usage accounting (token counts + cost).
+            // Only sent to openrouter.ai — strict custom gateways may reject
+            // unknown body fields.
+            ...(apiUrl.includes('openrouter.ai') ? { usage: { include: true } } : {}),
+            // User-defined extra body parameters merged last so they can
+            // override any of the above. Used for provider-specific params
+            // like thinking control (e.g. {"thinking":{"type":"disabled"}}).
+            ...(extraBody ?? {}),
+          }),
+
+          signal: attemptSignal,
+        });
       } catch (networkError: unknown) {
         const err = networkError instanceof Error ? networkError : new Error(String(networkError));
         throw classifyOpenRouterError({ cause: err });
       }
 
-      const requestId = response.headers.get('x-request-id') ?? response.headers.get('x-openrouter-request-id');
+      const requestId =
+        response.headers.get('x-request-id') ??
+        response.headers.get('x-openrouter-request-id');
+
       if (requestId) {
         priorRequestId = requestId;
       } else {
-        logger.debug('SDK', 'OpenRouter response missing request-id header; retry dedup is best-effort');
+        logger.debug(
+          'SDK',
+          'OpenRouter response missing request-id header; retry dedup is best-effort'
+        );
       }
 
       if (!response.ok) {
         const errorText = await response.text();
+
         throw classifyOpenRouterError({
           status: response.status,
           bodyText: errorText,
@@ -279,11 +457,14 @@ export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfi
           status: response.status,
           bodyText: `${responseData.error.code} ${responseData.error.message ?? ''}`,
           headers: response.headers,
-          cause: new Error(`OpenRouter API error: ${responseData.error.code} - ${responseData.error.message}`),
+          cause: new Error(
+            `OpenRouter API error: ${responseData.error.code} - ${responseData.error.message}`
+          ),
         });
       }
 
       return responseData;
+
     }, { label: `OpenRouter ${model}` });
 
     if (!data.choices?.[0]?.message?.content) {
@@ -295,17 +476,29 @@ export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfi
     const tokensUsed = data.usage?.total_tokens;
     const realInputTokens = data.usage?.prompt_tokens;
     const realOutputTokens = data.usage?.completion_tokens;
-    // usage.cost is what openrouter.ai charged in credits (~USD); with BYOK the
-    // model spend is reported separately as upstream_inference_cost. Custom
-    // gateways usually omit both — costUsd stays undefined (never estimated).
-    const orCost = typeof data.usage?.cost === 'number' ? data.usage.cost : undefined;
-    const upstreamCost = typeof data.usage?.cost_details?.upstream_inference_cost === 'number'
-      ? data.usage.cost_details.upstream_inference_cost
-      : undefined;
-    const costUsd = orCost !== undefined || upstreamCost !== undefined
-      ? (orCost ?? 0) + (upstreamCost ?? 0)
-      : undefined;
-    const servedModel = typeof data.model === 'string' && data.model ? data.model : undefined;
+
+    // usage.cost is what openrouter.ai charged in credits (~USD);
+    // with BYOK the model spend is reported separately as upstream_inference_cost.
+    // Custom gateways usually omit both — costUsd stays undefined.
+    const orCost =
+      typeof data.usage?.cost === 'number'
+        ? data.usage.cost
+        : undefined;
+
+    const upstreamCost =
+      typeof data.usage?.cost_details?.upstream_inference_cost === 'number'
+        ? data.usage.cost_details.upstream_inference_cost
+        : undefined;
+
+    const costUsd =
+      orCost !== undefined || upstreamCost !== undefined
+        ? (orCost ?? 0) + (upstreamCost ?? 0)
+        : undefined;
+
+    const servedModel =
+      typeof data.model === 'string' && data.model
+        ? data.model
+        : undefined;
 
     if (tokensUsed) {
       logger.info('SDK', 'OpenRouter API usage', {
@@ -325,10 +518,16 @@ export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfi
       }
     }
 
-    return { content, tokensUsed, inputTokens: realInputTokens, outputTokens: realOutputTokens, costUsd, servedModel };
+    return {
+      content,
+      tokensUsed,
+      inputTokens: realInputTokens,
+      outputTokens: realOutputTokens,
+      costUsd,
+      servedModel
+    };
   }
-
-  private getOpenRouterConfig(): OpenRouterConfig {
+  private getOpenRouterConfig(): { apiKey: string; model: string; apiUrl: string; siteUrl?: string; appName?: string } {
     const settingsPath = USER_SETTINGS_PATH;
     const settings = SettingsDefaultsManager.loadFromFile(settingsPath);
 
@@ -353,8 +552,35 @@ export class OpenRouterProvider extends OpenAICompatibleProvider<OpenRouterConfi
 
     const siteUrl = settings.CLAUDE_MEM_OPENROUTER_SITE_URL || '';
     const appName = settings.CLAUDE_MEM_OPENROUTER_APP_NAME || 'claude-mem';
+    const reasoningEffort = parseOpenRouterReasoningEffort(settings.CLAUDE_MEM_OPENROUTER_REASONING_EFFORT);
+    let extraBody: Record<string, unknown> | null = null;
+    try {
+      extraBody = parseOpenRouterExtraBody(settings.CLAUDE_MEM_OPENROUTER_EXTRA_BODY);
+    } catch (error) {
+      logger.warn('SETTINGS', 'Ignoring invalid OpenRouter extra body setting', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
 
-    return { apiKey, model, apiUrl, siteUrl, appName };
+    // Parse optional extra body parameters (JSON string). Merged into the
+    // request body last so users can override defaults or add provider-specific
+    // fields like thinking control: {"thinking":{"type":"disabled"}}.
+    let extraBody: Record<string, unknown> | undefined;
+    const extraBodyRaw = settings.CLAUDE_MEM_OPENROUTER_EXTRA_BODY;
+    if (extraBodyRaw) {
+      try {
+        const parsed = JSON.parse(extraBodyRaw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          extraBody = parsed as Record<string, unknown>;
+        } else {
+          logger.warn('SDK', 'CLAUDE_MEM_OPENROUTER_EXTRA_BODY must be a JSON object, ignoring');
+        }
+      } catch {
+        logger.warn('SDK', 'CLAUDE_MEM_OPENROUTER_EXTRA_BODY is not valid JSON, ignoring');
+      }
+    }
+
+    return { apiKey, model, apiUrl, siteUrl, appName, extraBody };
   }
 }
 

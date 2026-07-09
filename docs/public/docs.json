@@ -42,7 +42,10 @@
           "usage/knowledge-agents",
           "usage/claude-desktop",
           "usage/private-tags",
+          "usage/auto-redaction",
+          "usage/dedup-folding",
           "usage/export-import",
+          "usage/transcript-backfill",
           "usage/manual-recovery",
           "usage/folder-context"
         ]
@@ -61,6 +64,22 @@
         "icon": "terminal",
         "pages": [
           "antigravity-cli/setup"
+        ]
+      },
+      {
+        "group": "Kiro CLI Integration",
+        "icon": "terminal",
+        "pages": [
+          "kiro-cli/setup",
+          "kiro-cli/parity",
+          "kiro-cli/troubleshooting"
+        ]
+      },
+      {
+        "group": "Antigravity Integration",
+        "icon": "rocket",
+        "pages": [
+          "antigravity/setup"
         ]
       },
       {
@@ -93,7 +112,8 @@
         "group": "Hosted Server",
         "icon": "cloud",
         "pages": [
-          "hosted-server"
+          "hosted-server",
+          "cloud-sync"
         ]
       },
       {

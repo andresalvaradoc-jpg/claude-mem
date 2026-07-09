@@ -18,6 +18,12 @@ mock.module('../../../../src/shared/paths.js', () => ({
   paths: realPaths.paths,
 }));
 
+// Mutable reference so individual tests can control loadClaudeMemEnv's return value.
+let mockClaudeMemEnv: Record<string, string | undefined> = {};
+mock.module('../../../../src/shared/EnvManager.js', () => ({
+  loadClaudeMemEnv: () => mockClaudeMemEnv,
+}));
+
 import { SearchRoutes } from '../../../../src/services/worker/http/routes/SearchRoutes.js';
 
 let loggerSpies: ReturnType<typeof spyOn>[] = [];
@@ -81,13 +87,16 @@ describe('SearchRoutes Welcome Hint', () => {
     };
 
     generateContextStub.mockClear();
+    mockClaudeMemEnv = {};
     delete process.env.CLAUDE_MEM_WELCOME_HINT_ENABLED;
+    delete process.env.CLAUDE_MEM_PROVIDER;
   });
 
   afterEach(() => {
     loggerSpies.forEach(spy => spy.mockRestore());
     delete process.env.CLAUDE_MEM_WELCOME_HINT_ENABLED;
     delete process.env.CLAUDE_MEM_WORKER_PORT;
+    delete process.env.CLAUDE_MEM_PROVIDER;
   });
 
   afterAll(() => {
@@ -131,6 +140,30 @@ describe('SearchRoutes Welcome Hint', () => {
     handler(req, res as unknown as Response);
     await new Promise(resolve => setImmediate(resolve));
 
+    expect(generateContextStub).toHaveBeenCalledTimes(1);
+    expect(res.send).toHaveBeenCalledWith('CONTEXT_FROM_GENERATOR');
+  });
+
+  it('skips the welcome hint when summaries exist without observations', async () => {
+    const observationCountStub = mock(() => ({ count: 0 }));
+    const summaryCountStub = mock(() => ({ count: 2 }));
+    prepareStub = mock((sql: string) => ({
+      get: sql.includes('session_summaries') ? summaryCountStub : observationCountStub,
+    }));
+    mockSessionStore = { db: { prepare: prepareStub } };
+    mockSearchManager = { getSessionStore: () => mockSessionStore };
+
+    const routes = new SearchRoutes(mockSearchManager);
+    const handler = captureContextInjectHandler(routes);
+
+    const res = createMockRes();
+    const req = { query: { projects: '/path/to/summary-project' } } as unknown as Request;
+
+    handler(req, res as unknown as Response);
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(observationCountStub).toHaveBeenCalledTimes(1);
+    expect(summaryCountStub).toHaveBeenCalledTimes(1);
     expect(generateContextStub).toHaveBeenCalledTimes(1);
     expect(res.send).toHaveBeenCalledWith('CONTEXT_FROM_GENERATOR');
   });
@@ -242,6 +275,62 @@ describe('SearchRoutes Welcome Hint', () => {
     expect(generateContextStub).not.toHaveBeenCalled();
   });
 
+  it('does not cache mixed-project positive state onto later single-project requests', async () => {
+    let invocation = 0;
+    prepareStub = mock(() => ({
+      get: mock(() => ({ count: invocation++ === 0 ? 1 : 0 })),
+    }));
+    mockSessionStore = { db: { prepare: prepareStub } };
+    mockSearchManager = { getSessionStore: () => mockSessionStore };
+
+    const routes = new SearchRoutes(mockSearchManager);
+    const handler = captureContextInjectHandler(routes);
+
+    const mixedRes = createMockRes();
+    const mixedReq = {
+      query: { projects: 'empty:dream,nonempty' }
+    } as unknown as Request;
+
+    handler(mixedReq, mixedRes as unknown as Response);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(generateContextStub).toHaveBeenCalledTimes(1);
+
+    generateContextStub.mockClear();
+    const singleRes = createMockRes();
+    const singleReq = {
+      query: { projects: 'empty:dream' }
+    } as unknown as Request;
+
+    handler(singleReq, singleRes as unknown as Response);
+    await new Promise(resolve => setImmediate(resolve));
+
+    const body = (singleRes.send as any).mock.calls[0][0] as string;
+    expect(body).toContain('# claude-mem status');
+    expect(generateContextStub).not.toHaveBeenCalled();
+  });
+
+  it('skips the welcome hint when a dream project has summaries but no observations', async () => {
+    prepareStub = mock((sql: string) => ({
+      get: mock(() => ({ count: sql.includes('session_summaries') ? 1 : 0 })),
+    }));
+    mockSessionStore = { db: { prepare: prepareStub } };
+    mockSearchManager = { getSessionStore: () => mockSessionStore };
+
+    const routes = new SearchRoutes(mockSearchManager);
+    const handler = captureContextInjectHandler(routes);
+
+    const res = createMockRes();
+    const req = {
+      query: { projects: '/path/to/project:dream,/path/to/project' }
+    } as unknown as Request;
+
+    handler(req, res as unknown as Response);
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(generateContextStub).toHaveBeenCalledTimes(1);
+    expect(res.send).toHaveBeenCalledWith('CONTEXT_FROM_GENERATOR');
+  });
+
   it('uses the request-local worker port env override in the welcome hint URL', async () => {
     process.env.CLAUDE_MEM_WORKER_PORT = '43210';
 
@@ -256,5 +345,122 @@ describe('SearchRoutes Welcome Hint', () => {
 
     const body = (res.send as any).mock.calls[0][0] as string;
     expect(body).toContain('http://localhost:43210');
+  });
+
+  // ── Credential warning ──────────────────────────────────────────
+
+  it('prepends credential warning when .env has no credentials', async () => {
+    const routes = new SearchRoutes(mockSearchManager);
+    const handler = captureContextInjectHandler(routes);
+
+    const res = createMockRes();
+    const req = { query: { projects: '/path/to/empty-project' } } as unknown as Request;
+
+    handler(req, res as unknown as Response);
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(res.send).toHaveBeenCalledTimes(1);
+    const body = (res.send as any).mock.calls[0][0] as string;
+    expect(body).toContain('⚠️  claude-mem credentials not configured');
+    expect(body).toContain('Anthropic OAuth users can ignore this message.');
+    expect(body).toContain('Create ~/.claude-mem/.env with your API credentials');
+    expect(body).toContain('ANTHROPIC_AUTH_TOKEN=your-token');
+    expect(body).toContain('ANTHROPIC_API_KEY=your-key');
+    expect(body).toContain('# claude-mem status');
+    expect(body).toContain('/learn-codebase');
+    // Warning must appear before the welcome hint
+    expect(body.indexOf('⚠️')).toBeLessThan(body.indexOf('# claude-mem status'));
+  });
+
+  it('omits credential warning for CLI-auth providers without API credential env vars', async () => {
+    for (const provider of ['codex', 'codex-cli', 'kiro', 'kiro-cli']) {
+      process.env.CLAUDE_MEM_PROVIDER = provider;
+
+      const routes = new SearchRoutes(mockSearchManager);
+      const handler = captureContextInjectHandler(routes);
+
+      const res = createMockRes();
+      const req = { query: { projects: `/path/to/empty-${provider}` } } as unknown as Request;
+
+      handler(req, res as unknown as Response);
+      await new Promise(resolve => setImmediate(resolve));
+
+      const body = (res.send as any).mock.calls[0][0] as string;
+      expect(body).toContain('# claude-mem status');
+      expect(body).not.toContain('⚠️');
+      expect(body).not.toContain('credentials not configured');
+    }
+  });
+
+  it('omits credential warning when .env has ANTHROPIC_AUTH_TOKEN', async () => {
+    mockClaudeMemEnv = { ANTHROPIC_AUTH_TOKEN: 'test-token' };
+
+    const routes = new SearchRoutes(mockSearchManager);
+    const handler = captureContextInjectHandler(routes);
+
+    const res = createMockRes();
+    const req = { query: { projects: '/path/to/empty-project' } } as unknown as Request;
+
+    handler(req, res as unknown as Response);
+    await new Promise(resolve => setImmediate(resolve));
+
+    const body = (res.send as any).mock.calls[0][0] as string;
+    expect(body).toContain('# claude-mem status');
+    expect(body).not.toContain('⚠️');
+    expect(body).not.toContain('credentials not configured');
+  });
+
+  it('omits credential warning when .env has ANTHROPIC_API_KEY', async () => {
+    mockClaudeMemEnv = { ANTHROPIC_API_KEY: 'test-key' };
+
+    const routes = new SearchRoutes(mockSearchManager);
+    const handler = captureContextInjectHandler(routes);
+
+    const res = createMockRes();
+    const req = { query: { projects: '/path/to/empty-project' } } as unknown as Request;
+
+    handler(req, res as unknown as Response);
+    await new Promise(resolve => setImmediate(resolve));
+
+    const body = (res.send as any).mock.calls[0][0] as string;
+    expect(body).toContain('# claude-mem status');
+    expect(body).not.toContain('⚠️');
+    expect(body).not.toContain('credentials not configured');
+  });
+
+  it('omits credential warning when .env has GEMINI_API_KEY', async () => {
+    mockClaudeMemEnv = { GEMINI_API_KEY: 'test-gemini-key' };
+
+    const routes = new SearchRoutes(mockSearchManager);
+    const handler = captureContextInjectHandler(routes);
+
+    const res = createMockRes();
+    const req = { query: { projects: '/path/to/empty-project' } } as unknown as Request;
+
+    handler(req, res as unknown as Response);
+    await new Promise(resolve => setImmediate(resolve));
+
+    const body = (res.send as any).mock.calls[0][0] as string;
+    expect(body).toContain('# claude-mem status');
+    expect(body).not.toContain('⚠️');
+    expect(body).not.toContain('credentials not configured');
+  });
+
+  it('omits credential warning when .env has OPENROUTER_API_KEY', async () => {
+    mockClaudeMemEnv = { OPENROUTER_API_KEY: 'test-openrouter-key' };
+
+    const routes = new SearchRoutes(mockSearchManager);
+    const handler = captureContextInjectHandler(routes);
+
+    const res = createMockRes();
+    const req = { query: { projects: '/path/to/empty-project' } } as unknown as Request;
+
+    handler(req, res as unknown as Response);
+    await new Promise(resolve => setImmediate(resolve));
+
+    const body = (res.send as any).mock.calls[0][0] as string;
+    expect(body).toContain('# claude-mem status');
+    expect(body).not.toContain('⚠️');
+    expect(body).not.toContain('credentials not configured');
   });
 });

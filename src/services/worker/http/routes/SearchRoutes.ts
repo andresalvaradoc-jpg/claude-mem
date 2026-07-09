@@ -5,12 +5,14 @@ import path from 'path';
 import { z } from 'zod';
 import { SearchManager } from '../../SearchManager.js';
 import type { SearchTelemetryEnvelope } from '../../SearchManager.js';
+import { SEARCH_CONSTANTS } from '../../search/types.js';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { validateBody } from '../middleware/validateBody.js';
 import { logger } from '../../../../utils/logger.js';
 import { groupByDate } from '../../../../shared/timeline-formatting.js';
-import { countObservationsByProjects } from '../../../context/ObservationCompiler.js';
+import { countObservationsByProjects, countSummariesByProjects } from '../../../context/ObservationCompiler.js';
 import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
+import { loadClaudeMemEnv } from '../../../../shared/EnvManager.js';
 import { USER_SETTINGS_PATH } from '../../../../shared/paths.js';
 import type { ObservationSearchResult, SessionSummarySearchResult } from '../../../sqlite/types.js';
 import { captureEvent } from '../../../telemetry/telemetry.js';
@@ -56,6 +58,14 @@ How it works: \`/how-it-works\`
 This message disappears once the first observation lands.
 `;
 
+function isCliAuthProvider(provider: string | undefined): boolean {
+  const normalized = String(provider ?? '').trim().toLowerCase();
+  return normalized === 'codex'
+    || normalized === 'codex-cli'
+    || normalized === 'kiro'
+    || normalized === 'kiro-cli';
+}
+
 const semanticContextSchema = z.object({
   q: z.string().optional(),
   project: z.string().optional(),
@@ -67,9 +77,9 @@ const semanticContextSchema = z.object({
 export class SearchRoutes extends BaseRouteHandler {
   private cachedSettings: ReturnType<typeof SettingsDefaultsManager.loadFromFile> | null = null;
   private cachedSettingsAt = 0;
-  // Scope this cache to the route instance so separate server/test instances do
-  // not inherit each other's positive observation state through shared modules.
-  private readonly projectsKnownNonEmpty = new Set<string>();
+  // Cache exact request project-sets only; a mixed non-empty request must not
+  // imply that each individual project inside it has context.
+  private readonly projectSetsKnownNonEmpty = new Set<string>();
 
   constructor(
     private searchManager: SearchManager
@@ -89,18 +99,19 @@ export class SearchRoutes extends BaseRouteHandler {
     return this.cachedSettings;
   }
 
-  private projectsHaveObservations(
+  private projectsHaveContext(
     sessionStore: ReturnType<SearchManager['getSessionStore']>,
     projects: string[],
     platformSource?: string,
   ): boolean {
-    const cacheKey = platformSource ? `${platformSource}\0${projects.join('\0')}` : projects.join('\0');
-    if (this.projectsKnownNonEmpty.has(cacheKey)) {
+    const cacheKey = projects.join('\0');
+    if (this.projectSetsKnownNonEmpty.has(cacheKey)) {
       return true;
     }
-    const observationCount = countObservationsByProjects(sessionStore, projects, platformSource);
-    if (observationCount > 0) {
-      this.projectsKnownNonEmpty.add(cacheKey);
+    const observationCount = countObservationsByProjects(sessionStore, projects);
+    const summaryCount = countSummariesByProjects(sessionStore, projects);
+    if (observationCount > 0 || summaryCount > 0) {
+      this.projectSetsKnownNonEmpty.add(cacheKey);
       return true;
     }
     return false;
@@ -303,11 +314,51 @@ export class SearchRoutes extends BaseRouteHandler {
     if (hintEnabled && !full) {
       const sessionStore = this.searchManager.getSessionStore();
       // Memoized: skips the COUNT(*) query once any project in the set has
-      // observations. Hot-path: PostToolUse fires after every Read/Edit.
-      if (!this.projectsHaveObservations(sessionStore, projects, platformSource)) {
+      // observations or summaries. Hot-path: PostToolUse fires after every
+      // Read/Edit.
+      if (!this.projectsHaveContext(sessionStore, projects)) {
         const port = process.env.CLAUDE_MEM_WORKER_PORT ?? settings.CLAUDE_MEM_WORKER_PORT;
         const viewerUrl = `http://localhost:${port}`;
-        const hintBody = WELCOME_HINT_TEMPLATE.replace('{viewer_url}', viewerUrl);
+        let hintBody = WELCOME_HINT_TEMPLATE.replace('{viewer_url}', viewerUrl);
+
+        // Surface missing credentials at session start (#3027).
+        //
+        // Marketplace installs never create ~/.claude-mem/.env, so non-OAuth
+        // users (DeepSeek, OpenRouter, custom gateways) get silent failures
+        // — the SDK subprocess has no credentials, every observation attempt
+        // returns "Not logged in", and 0 observations are ever stored.
+        //
+        // We intentionally do NOT try to detect Anthropic OAuth here: the
+        // OAuth token lives in the platform keychain and is only read at SDK
+        // spawn time (buildIsolatedEnvWithFreshOAuth, async). There is no
+        // reliable sync signal in the worker process. OAuth users who see
+        // this warning briefly can ignore it — it self-clears as soon as the
+        // first observation lands.
+        const credEnv = loadClaudeMemEnv();
+        const hasCreds = credEnv.ANTHROPIC_API_KEY
+          || credEnv.ANTHROPIC_AUTH_TOKEN
+          || credEnv.GEMINI_API_KEY
+          || credEnv.OPENROUTER_API_KEY;
+        const selectedProvider = process.env.CLAUDE_MEM_PROVIDER ?? settings.CLAUDE_MEM_PROVIDER;
+        if (!hasCreds && !isCliAuthProvider(selectedProvider)) {
+          const credWarning = [
+            '⚠️  claude-mem credentials not configured — observations cannot be generated.',
+            'Anthropic OAuth users can ignore this message.',
+            '',
+            'Create ~/.claude-mem/.env with your API credentials:',
+            '```',
+            '# For custom gateways (DeepSeek, BigModel, etc.):',
+            'ANTHROPIC_AUTH_TOKEN=your-token',
+            'ANTHROPIC_BASE_URL=https://your-api-endpoint',
+            '',
+            '# Or for direct Anthropic API:',
+            'ANTHROPIC_API_KEY=your-key',
+            '```',
+            'Then restart Claude Code. See https://docs.claude-mem.ai/configuration',
+          ].join('\n');
+          hintBody = credWarning + '\n\n' + hintBody;
+        }
+
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         res.send(hintBody);
         return;
@@ -365,7 +416,27 @@ export class SearchRoutes extends BaseRouteHandler {
     const query = SearchRoutes.firstString(req.body?.q) ?? SearchRoutes.firstString(req.query.q) ?? '';
     const project = SearchRoutes.firstString(req.body?.project) ?? SearchRoutes.firstString(req.query.project);
     const limit = Math.min(Math.max(parseInt(String(req.body?.limit || req.query.limit || '5'), 10) || 5, 1), 20);
-    const platformSource = this.getOptionalPlatformSourceFromRequest(req);
+    const semanticWindowLimit = SEARCH_CONSTANTS.CHROMA_BATCH_SIZE;
+    const scopedSearchArgs = project
+      ? {
+          query,
+          type: 'observations',
+          project,
+          limit: String(limit),
+          format: 'json',
+          orderBy: 'relevance',
+        }
+      : {
+          query,
+          type: 'observations',
+          limit: String(limit),
+          format: 'json',
+          orderBy: 'relevance',
+        };
+    const observationKey = (obs: any): string => String(
+      obs?.id
+      ?? `${obs?.title || ''}:${obs?.created_at || ''}:${obs?.project || ''}:${obs?.merged_into_project || ''}`
+    );
 
     if (!query || query.length < 20) {
       res.json({ context: '', count: 0 });
@@ -374,36 +445,95 @@ export class SearchRoutes extends BaseRouteHandler {
 
     let result: any;
     try {
-      result = await this.searchManager.search({
-        query,
-        type: 'observations',
-        project,
-        limit: String(limit),
-        format: 'json',
-        ...(platformSource ? { platformSource } : {}),
-      });
+      const scopedTelemetry: SearchTelemetryEnvelope = {};
+      result = await this.searchManager.search(
+        scopedSearchArgs,
+        scopedTelemetry,
+        { semanticHydrationLimit: semanticWindowLimit }
+      );
+      const scopedObservations = result?.observations || [];
+      if (project) {
+        try {
+          const fallbackTelemetry: SearchTelemetryEnvelope = {};
+          // Always run: the scoped result cannot self-report missing adopted rows,
+          // and CHROMA_BATCH_SIZE keeps the recovery window bounded.
+          const fallbackResult = await this.searchManager.search({
+            query,
+            type: 'observations',
+            limit: String(limit),
+            format: 'json',
+            orderBy: 'relevance'
+          }, fallbackTelemetry, { semanticHydrationLimit: semanticWindowLimit });
+          const fallbackUsedKeywordSearch =
+            fallbackTelemetry.search_strategy === 'fts'
+            || fallbackTelemetry.search_strategy === 'filter_only';
+          if (fallbackUsedKeywordSearch) {
+            result = {
+              ...(result || {}),
+              observations: scopedObservations,
+            };
+          } else {
+            const scopedObservationsByKey = new Map(
+              scopedObservations.map((obs: any) => [observationKey(obs), obs])
+            );
+            const seenObservationKeys = new Set<string>();
+            result = {
+              ...(result || {}),
+              observations: [
+                ...(fallbackResult?.observations || [])
+                  .filter((obs: any) => obs.project === project || obs.merged_into_project === project)
+                  .filter((obs: any) => {
+                    const key = observationKey(obs);
+                    if (seenObservationKeys.has(key)) return false;
+                    seenObservationKeys.add(key);
+                    return true;
+                  })
+                  .map((obs: any) => scopedObservationsByKey.get(observationKey(obs)) || obs),
+                ...scopedObservations.filter((obs: any) => {
+                  const key = observationKey(obs);
+                  if (seenObservationKeys.has(key)) return false;
+                  seenObservationKeys.add(key);
+                  return true;
+                }),
+              ],
+            };
+          }
+        } catch (fallbackError) {
+          if (!scopedObservations.length) throw fallbackError;
+          const normalizedFallbackError = fallbackError instanceof Error
+            ? fallbackError
+            : new Error(String(fallbackError));
+          logger.warn(
+            'HTTP',
+            'Semantic context fallback failed, keeping scoped results',
+            { queryLength: query.length, project },
+            normalizedFallbackError
+          );
+        }
+      }
     } catch (error) {
       const normalizedError = error instanceof Error ? error : new Error(String(error));
-      logger.error('HTTP', 'Semantic context query failed', { query, project, platformSource }, normalizedError);
+      logger.error('HTTP', 'Semantic context query failed', { queryLength: query.length, project }, normalizedError);
       res.json({ context: '', count: 0 });
       return;
     }
 
     const observations = result?.observations || [];
-    if (!observations.length) {
+    const renderedObservations = observations.slice(0, limit);
+    if (!renderedObservations.length) {
       res.json({ context: '', count: 0 });
       return;
     }
 
     const lines: string[] = ['## Relevant Past Work (semantic match)\n'];
-    for (const obs of observations.slice(0, limit)) {
+    for (const obs of renderedObservations) {
       const date = obs.created_at?.slice(0, 10) || '';
       lines.push(`### ${obs.title || 'Observation'} (${date})`);
       if (obs.narrative) lines.push(obs.narrative);
       lines.push('');
     }
 
-    res.json({ context: lines.join('\n'), count: observations.length });
+    res.json({ context: lines.join('\n'), count: renderedObservations.length });
   });
 
   private queryWithPlatformSource(req: Request): Record<string, any> {

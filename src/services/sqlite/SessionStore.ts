@@ -1,5 +1,6 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
-import { DATA_DIR, DB_PATH, ensureDir, OBSERVER_SESSIONS_PROJECT } from '../../shared/paths.js';
+import { existsSync, readFileSync } from 'fs';
+import { DATA_DIR, DB_PATH, ensureDir, OBSERVER_SESSIONS_PROJECT, paths } from '../../shared/paths.js';
 import { logger } from '../../utils/logger.js';
 import {
   TableColumnInfo,
@@ -9,14 +10,23 @@ import {
   ObservationRecord,
   SessionSummaryRecord,
   UserPromptRecord,
+  AdvisorCallRecord,
   LatestPromptResult
 } from '../../types/database.js';
 import type { ObservationSearchResult, SessionSummarySearchResult } from './types.js';
 import { computeObservationContentHash } from './observations/store.js';
+import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
+import {
+  computeTitleNormKey, findTier0Canonical, bumpTokenDf, isFuzzyReady, recordTier1Candidates,
+  runDedupScan as runDedupScanAll,
+  type DedupRuntimeConfig,
+} from './dedup-store.js';
+import { parseFileList } from './observations/files.js';
 import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource, sortPlatformSources } from '../../shared/platform-source.js';
 import { findRecentDuplicateUserPrompt as findRecentDuplicateUserPromptRecord } from './prompts/get.js';
+import { applyLegacyPromptBloatMaintenance } from './maintenance.js';
 import { normalizeStoredPromptText } from './prompt-storage.js';
-import { applySqliteConnectionPragmas } from './connection.js';
+import { applySqliteBusyTimeout, ensureDatabaseParentDir } from './connection.js';
 
 interface IndexColumnInfo {
   seqno: number;
@@ -67,15 +77,15 @@ interface SdkSessionDetailRow {
 export class SessionStore {
   public db: Database;
 
-  constructor(dbPathOrDb: string | Database = DB_PATH) {
+  constructor(dbPathOrDb: string | Database = DB_PATH, options: { cloudSyncStatePath?: string } = {}) {
     if (dbPathOrDb instanceof Database) {
       this.db = dbPathOrDb;
+      applySqliteBusyTimeout(this.db);
     } else {
-      if (dbPathOrDb !== ':memory:') {
-        ensureDir(DATA_DIR);
-      }
+      ensureDatabaseParentDir(dbPathOrDb);
       this.db = new Database(dbPathOrDb);
     }
+    applySqliteBusyTimeout(this.db);
 
     applySqliteConnectionPragmas(this.db);
 
@@ -103,54 +113,7 @@ export class SessionStore {
     this.dropDeadPendingMessagesColumns();
     this.ensurePendingMessagesToolUseIdColumn();
     this.dropWorkerPidColumn();
-    this.ensureSDKSessionsPlatformContentIdentity();
-    this.ensureUserPromptsSessionDbId();
-    this.ensurePendingMessagesSessionToolUniqueIndex();
-  }
-
-  private getIndexColumns(indexName: string): string[] {
-    return (this.db.query(`PRAGMA index_info(${JSON.stringify(indexName)})`).all() as IndexColumnInfo[])
-      .map(col => col.name);
-  }
-
-  private hasUniqueIndexOnColumns(table: string, columns: string[]): boolean {
-    const indexes = this.db.query(`PRAGMA index_list(${table})`).all() as IndexInfo[];
-    return indexes.some(index => {
-      if (index.unique !== 1) return false;
-      const indexColumns = this.getIndexColumns(index.name);
-      return indexColumns.length === columns.length
-        && indexColumns.every((column, i) => column === columns[i]);
-    });
-  }
-
-  private resolvePromptSessionDbId(contentSessionId: string, sessionDbId?: number, platformSource?: string): number | null {
-    if (sessionDbId !== undefined) return sessionDbId;
-
-    const normalizedPlatformSource = platformSource ? normalizePlatformSource(platformSource) : undefined;
-    if (normalizedPlatformSource) {
-      const row = this.db.prepare(`
-        SELECT id
-        FROM sdk_sessions
-        WHERE COALESCE(NULLIF(platform_source, ''), ?) = ?
-          AND content_session_id = ?
-        LIMIT 1
-      `).get(DEFAULT_PLATFORM_SOURCE, normalizedPlatformSource, contentSessionId) as { id: number } | undefined;
-
-      return row?.id ?? null;
-    }
-
-    const row = this.db.prepare(`
-      SELECT id
-      FROM sdk_sessions
-      WHERE content_session_id = ?
-      ORDER BY CASE COALESCE(NULLIF(platform_source, ''), '${DEFAULT_PLATFORM_SOURCE}')
-        WHEN '${DEFAULT_PLATFORM_SOURCE}' THEN 0
-        ELSE 1
-      END, id
-      LIMIT 1
-    `).get(contentSessionId) as { id: number } | undefined;
-
-    return row?.id ?? null;
+    applyLegacyPromptBloatMaintenance(this.db);
   }
 
   private dropWorkerPidColumn(): void {
@@ -441,6 +404,67 @@ export class SessionStore {
     }
   }
 
+  private ensureSyncedAtColumns(cloudSyncStatePath: string): void {
+    // Not gated on a schema_versions row: the community-edge line already
+    // consumed versions 36-38 without adding synced_at, so affected DBs have
+    // those version rows but not the columns. The PRAGMA checks are the real
+    // guard; version 39 is recorded for bookkeeping only.
+    let columnsAdded = false;
+
+    for (const table of ['observations', 'session_summaries', 'user_prompts']) {
+      const tableInfo = this.db.query(`PRAGMA table_info(${table})`).all() as TableColumnInfo[];
+      const hasSyncedAt = tableInfo.some(col => col.name === 'synced_at');
+
+      if (!hasSyncedAt) {
+        this.db.run(`ALTER TABLE ${table} ADD COLUMN synced_at INTEGER`);
+        logger.debug('DB', `Added synced_at column to ${table} table`);
+        columnsAdded = true;
+      }
+
+      this.db.run(`CREATE INDEX IF NOT EXISTS idx_${table}_unsynced ON ${table}(id) WHERE synced_at IS NULL`);
+    }
+
+    // Legacy cursor adoption is once-only: it runs only in the call that
+    // created the columns.
+    if (columnsAdded) {
+      this.stampRowsSyncedByLegacyClient(cloudSyncStatePath);
+    }
+
+    this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(39, new Date().toISOString());
+  }
+
+  // Rows the standalone cloud-sync client already uploaded (its cursors live in
+  // cloud-sync-state.json) are stamped so they are not re-uploaded. The state
+  // file is left in place — device-id adoption still reads it.
+  private stampRowsSyncedByLegacyClient(statePath: string): void {
+    if (!existsSync(statePath)) return;
+
+    let state: { lastId?: number; lastSummaryId?: number; lastPromptId?: number };
+    try {
+      state = JSON.parse(readFileSync(statePath, 'utf-8'));
+    } catch (error) {
+      logger.warn('DB', 'Failed to read legacy cloud-sync state, skipping synced_at adoption', { statePath }, error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    if (state === null || typeof state !== 'object') {
+      logger.warn('DB', 'Legacy cloud-sync state is not an object, skipping synced_at adoption', { statePath });
+      return;
+    }
+
+    const now = Date.now();
+    const cursors: Array<[table: string, lastSyncedId: unknown]> = [
+      ['observations', state.lastId],
+      ['session_summaries', state.lastSummaryId],
+      ['user_prompts', state.lastPromptId],
+    ];
+
+    for (const [table, lastSyncedId] of cursors) {
+      if (!(typeof lastSyncedId === 'number' && lastSyncedId > 0)) continue;
+      this.db.prepare(`UPDATE ${table} SET synced_at = ? WHERE id <= ? AND synced_at IS NULL`).run(now, lastSyncedId);
+      logger.debug('DB', `Stamped synced_at on ${table} rows already uploaded by the legacy cloud-sync client`, { lastSyncedId });
+    }
+  }
+
   private dropDeadPendingMessagesColumns(): void {
     const applied = this.db.prepare('SELECT version FROM schema_versions WHERE version = ?').get(31) as SchemaVersion | undefined;
 
@@ -508,6 +532,7 @@ export class SessionStore {
       CREATE TABLE IF NOT EXISTS observations (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         memory_session_id TEXT NOT NULL,
+        content_session_id TEXT,
         project TEXT NOT NULL,
         text TEXT NOT NULL,
         type TEXT NOT NULL,
@@ -524,6 +549,7 @@ export class SessionStore {
       CREATE TABLE IF NOT EXISTS session_summaries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         memory_session_id TEXT UNIQUE NOT NULL,
+        content_session_id TEXT,
         project TEXT NOT NULL,
         request TEXT,
         investigated TEXT,
@@ -542,6 +568,13 @@ export class SessionStore {
       CREATE INDEX IF NOT EXISTS idx_session_summaries_project ON session_summaries(project);
       CREATE INDEX IF NOT EXISTS idx_session_summaries_created ON session_summaries(created_at_epoch DESC);
     `);
+
+    const sdkSessionColumns = this.db.query('PRAGMA table_info(sdk_sessions)').all() as TableColumnInfo[];
+    const hasPlatformSource = sdkSessionColumns.some(col => col.name === 'platform_source');
+    if (hasPlatformSource) {
+      this.db.run('CREATE INDEX IF NOT EXISTS idx_sdk_sessions_platform_source ON sdk_sessions(platform_source)');
+      this.db.run('CREATE UNIQUE INDEX IF NOT EXISTS ux_sdk_sessions_platform_content ON sdk_sessions(platform_source, content_session_id)');
+    }
 
     this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(4, new Date().toISOString());
   }
@@ -883,6 +916,147 @@ export class SessionStore {
     this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(16, new Date().toISOString());
 
     logger.debug('DB', 'pending_messages table created successfully');
+  }
+
+  /**
+   * Durable, verbatim record of every `advisor` tool call. The advisor is a
+   * server-side tool (server_tool_use in the transcript) — it never fires
+   * PostToolUse and never enters the observation pipeline, so rows here come
+   * from transcript scans in the Stop hook (see shared/advisor-transcript.ts)
+   * via POST /api/advisor-calls. The advice text is the whole point of the
+   * call and is stored in full; the forwarded context is not (the advisor
+   * forwards the entire conversation, which already lives on disk) — only a
+   * pointer (transcript_path + line number) plus the turn's user message.
+   * tool_use_id (the srvtoolu_... id) is UNIQUE so replayed scans are no-ops.
+   *
+   * v37 drops any v36-era table: v36 only ever existed on an unmerged branch
+   * whose capture path never fired, so the table is provably empty.
+   */
+  private createAdvisorCallsTable(): void {
+    const applied = this.db.prepare('SELECT version FROM schema_versions WHERE version = ?').get(37) as SchemaVersion | undefined;
+    if (applied) return;
+
+    this.db.run('DROP TABLE IF EXISTS advisor_calls');
+
+    logger.debug('DB', 'Creating advisor_calls table');
+
+    this.db.run(`
+      CREATE TABLE advisor_calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_db_id INTEGER NOT NULL,
+        content_session_id TEXT NOT NULL,
+        project TEXT NOT NULL,
+        platform_source TEXT NOT NULL,
+        tool_use_id TEXT NOT NULL,
+        advisor_model TEXT,
+        cwd TEXT,
+        last_user_message TEXT,
+        transcript_path TEXT,
+        transcript_line_number INTEGER,
+        advice TEXT NOT NULL,
+        occurred_at_epoch INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        created_at_epoch INTEGER NOT NULL,
+        FOREIGN KEY (session_db_id) REFERENCES sdk_sessions(id) ON DELETE CASCADE
+      )
+    `);
+
+    this.db.run('CREATE UNIQUE INDEX IF NOT EXISTS idx_advisor_calls_tool_use ON advisor_calls(tool_use_id)');
+    this.db.run('CREATE INDEX IF NOT EXISTS idx_advisor_calls_session ON advisor_calls(session_db_id)');
+    this.db.run('CREATE INDEX IF NOT EXISTS idx_advisor_calls_project ON advisor_calls(project)');
+    this.db.run('CREATE INDEX IF NOT EXISTS idx_advisor_calls_occurred ON advisor_calls(occurred_at_epoch DESC)');
+
+    this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(37, new Date().toISOString());
+
+    logger.debug('DB', 'advisor_calls table created successfully');
+  }
+
+  /**
+   * Insert an advisor call; a duplicate tool_use_id (replayed transcript
+   * scan, re-fired Stop hook) is ignored. Returns the row id and whether
+   * this call actually inserted it — callers broadcast only fresh inserts.
+   */
+  recordAdvisorCall(input: {
+    sessionDbId: number;
+    contentSessionId: string;
+    project: string;
+    platformSource: string;
+    toolUseId: string;
+    advisorModel?: string | null;
+    cwd?: string | null;
+    lastUserMessage?: string | null;
+    transcriptPath?: string | null;
+    transcriptLineNumber?: number | null;
+    advice: string;
+    occurredAtEpoch: number;
+  }): { id: number; inserted: boolean } {
+    const now = new Date();
+
+    const result = this.db.prepare(`
+      INSERT OR IGNORE INTO advisor_calls
+      (session_db_id, content_session_id, project, platform_source, tool_use_id, advisor_model, cwd, last_user_message, transcript_path, transcript_line_number, advice, occurred_at_epoch, created_at, created_at_epoch)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.sessionDbId,
+      input.contentSessionId,
+      input.project,
+      input.platformSource,
+      input.toolUseId,
+      input.advisorModel ?? null,
+      input.cwd ?? null,
+      input.lastUserMessage ?? null,
+      input.transcriptPath ?? null,
+      input.transcriptLineNumber ?? null,
+      input.advice,
+      input.occurredAtEpoch,
+      now.toISOString(),
+      now.getTime()
+    );
+
+    if (result.changes > 0) {
+      return { id: Number(result.lastInsertRowid), inserted: true };
+    }
+
+    const existing = this.db.prepare('SELECT id FROM advisor_calls WHERE tool_use_id = ?').get(input.toolUseId) as { id: number } | undefined;
+    return { id: existing?.id ?? 0, inserted: false };
+  }
+
+  getAdvisorCalls(offset: number, limit: number, project?: string, platformSource?: string): { items: AdvisorCallRecord[]; hasMore: boolean; offset: number; limit: number } {
+    let query = 'SELECT * FROM advisor_calls';
+    const params: SQLQueryBindings[] = [];
+    const conditions: string[] = [];
+
+    if (project) {
+      conditions.push('project = ?');
+      params.push(project);
+    } else {
+      conditions.push('project != ?');
+      params.push(OBSERVER_SESSIONS_PROJECT);
+    }
+    if (platformSource) {
+      conditions.push('platform_source = ?');
+      params.push(platformSource);
+    }
+    if (conditions.length > 0) {
+      query += ` WHERE ${conditions.join(' AND ')}`;
+    }
+
+    query += ' ORDER BY occurred_at_epoch DESC LIMIT ? OFFSET ?';
+    params.push(limit + 1, offset);
+
+    const results = this.db.prepare(query).all(...params) as AdvisorCallRecord[];
+
+    return {
+      items: results.slice(0, limit),
+      hasMore: results.length > limit,
+      offset,
+      limit
+    };
+  }
+
+  getAdvisorCallById(id: number): AdvisorCallRecord | null {
+    const row = this.db.prepare('SELECT * FROM advisor_calls WHERE id = ?').get(id) as AdvisorCallRecord | undefined;
+    return row ?? null;
   }
 
   private renameSessionIdColumns(): void {
@@ -1395,7 +1569,18 @@ export class SessionStore {
     const nowIso = new Date(nowEpoch).toISOString();
     this.db.prepare(`
       UPDATE sdk_sessions
-      SET status = 'completed', completed_at = ?, completed_at_epoch = ?
+      SET status = 'completed',
+          completed_at = ?,
+          completed_at_epoch = ?,
+          user_prompt = CASE
+            WHEN EXISTS (
+              SELECT 1
+              FROM user_prompts up
+              WHERE up.content_session_id = sdk_sessions.content_session_id
+                AND up.prompt_number = 1
+            ) THEN NULL
+            ELSE user_prompt
+          END
       WHERE id = ?
     `).run(nowIso, nowEpoch, sessionDbId);
   }
@@ -1599,17 +1784,24 @@ export class SessionStore {
     return stmt.all(...params) as SessionObservationRow[];
   }
 
-  getObservationById(id: number, platformSource?: string): ObservationRecord | null {
-    if (!platformSource) {
-      const stmt = this.db.prepare(`
-        SELECT *
-        FROM observations
-        WHERE id = ?
-      `);
+  /**
+   * Set created_at/created_at_epoch for every observation of a session to a
+   * specific epoch. Used by the native-memory migration to date imported notes
+   * by their source file's mtime AFTER storage — the enqueue-time hint is
+   * unreliable because the agent's idle turns reset the pending timestamp before
+   * the observation is emitted. Returns the number of rows updated.
+   */
+  backdateObservationsForSession(memorySessionId: string, epochMs: number): number {
+    const iso = new Date(epochMs).toISOString();
+    const info = this.db.prepare(`
+      UPDATE observations
+      SET created_at_epoch = ?, created_at = ?
+      WHERE memory_session_id = ?
+    `).run(epochMs, iso, memorySessionId);
+    return info.changes;
+  }
 
-      return stmt.get(id) as ObservationRecord | undefined || null;
-    }
-
+  getObservationById(id: number): ObservationRecord | null {
     const stmt = this.db.prepare(`
       SELECT o.*
       FROM observations o
@@ -1621,6 +1813,39 @@ export class SessionStore {
     return stmt.get(id, normalizePlatformSource(platformSource)) as ObservationRecord | undefined || null;
   }
 
+  /**
+   * Delete an observation by ID.
+   * FTS index cleanup is handled automatically by the AFTER DELETE trigger.
+   * @returns true if a row was deleted, false if no observation matched.
+   */
+  deleteObservation(id: number): boolean {
+    const result = this.db.prepare('DELETE FROM observations WHERE id = ?').run(id);
+    return result.changes > 0;
+  }
+
+  /**
+   * Delete a session summary by ID.
+   * FTS index cleanup is handled automatically by the AFTER DELETE trigger.
+   * @returns true if a row was deleted, false if no summary matched.
+   */
+  deleteSessionSummary(id: number): boolean {
+    const result = this.db.prepare('DELETE FROM session_summaries WHERE id = ?').run(id);
+    return result.changes > 0;
+  }
+
+  /**
+   * Delete a user prompt by ID.
+   * FTS index cleanup is handled automatically by the AFTER DELETE trigger.
+   * @returns true if a row was deleted, false if no prompt matched.
+   */
+  deleteUserPrompt(id: number): boolean {
+    const result = this.db.prepare('DELETE FROM user_prompts WHERE id = ?').run(id);
+    return result.changes > 0;
+  }
+
+  /**
+   * Get observations by array of IDs with ordering and limit
+   */
   getObservationsByIds(
     ids: number[],
     options: { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; project?: string; platformSource?: string; type?: string | string[]; concepts?: string | string[]; files?: string | string[] } = {}
@@ -1629,7 +1854,7 @@ export class SessionStore {
 
     const { orderBy = 'date_desc', limit, project, platformSource, type, concepts, files } = options;
     const preserveIdOrder = orderBy === 'relevance';
-    const orderClause = preserveIdOrder ? '' : `ORDER BY o.created_at_epoch ${orderBy === 'date_asc' ? 'ASC' : 'DESC'}`;
+    const orderClause = preserveIdOrder ? '' : `ORDER BY created_at_epoch ${orderBy === 'date_asc' ? 'ASC' : 'DESC'}`;
     const limitClause = limit && !preserveIdOrder ? `LIMIT ${limit}` : '';
 
     const placeholders = ids.map(() => '?').join(',');
@@ -1694,8 +1919,86 @@ export class SessionStore {
     if (!preserveIdOrder) return rows;
 
     const rowMap = new Map(rows.map(r => [r.id, r]));
-    const ordered = ids.map(id => rowMap.get(id)).filter((r): r is ObservationSearchResult => !!r);
-    return limit ? ordered.slice(0, limit) : ordered;
+    const orderedRows = ids.map(id => rowMap.get(id)).filter((r): r is ObservationSearchResult => !!r);
+    // Relevance order comes from the caller, so apply any limit after reordering.
+    return limit ? orderedRows.slice(0, limit) : orderedRows;
+  }
+
+  dismissObservation(observationId: number, reason?: string): void {
+    const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
+    const metadata = trimmedReason ? JSON.stringify({ reason: trimmedReason }) : null;
+    this.db.prepare(`
+      INSERT INTO observation_feedback (observation_id, signal_type, session_db_id, created_at_epoch, metadata)
+      SELECT ?, 'dismissed', NULL, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM observation_feedback
+        WHERE observation_id = ? AND signal_type = 'dismissed'
+      )
+    `).run(observationId, Date.now(), metadata, observationId);
+  }
+
+  undismissObservation(observationId: number): void {
+    this.db.prepare(`
+      DELETE FROM observation_feedback
+      WHERE observation_id = ? AND signal_type = 'dismissed'
+    `).run(observationId);
+  }
+
+  isDismissed(observationId: number): boolean {
+    return this.db.prepare(`
+      SELECT 1 FROM observation_feedback
+      WHERE observation_id = ? AND signal_type = 'dismissed'
+      LIMIT 1
+    `).get(observationId) != null;
+  }
+
+  /**
+   * Mark an observation as "dismissed" so it stops surfacing proactively
+   * (file-context banner, SQLite search, session-start injection) WITHOUT
+   * deleting it — getObservationById / getObservationsByIds still return it.
+   * Fully reversible via undismissObservation.
+   *
+   * Activates the reserved observation_feedback table (signal_type='dismissed').
+   * That table has no UNIQUE(observation_id, signal_type) index, so idempotency
+   * is enforced with a guarded INSERT ... WHERE NOT EXISTS rather than
+   * INSERT OR IGNORE (which would need a conflict target that does not exist).
+   * A repeat dismiss of the same observation is a no-op.
+   *
+   * observation_id is an enforced FK to observations(id) (PRAGMA foreign_keys
+   * = ON), so callers must pass an existing observation id; the HTTP layer
+   * verifies existence first and returns 404 otherwise.
+   */
+  dismissObservation(observationId: number, reason?: string): void {
+    const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
+    const metadata = trimmedReason ? JSON.stringify({ reason: trimmedReason }) : null;
+    this.db.prepare(`
+      INSERT INTO observation_feedback (observation_id, signal_type, session_db_id, created_at_epoch, metadata)
+      SELECT ?, 'dismissed', NULL, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM observation_feedback
+        WHERE observation_id = ? AND signal_type = 'dismissed'
+      )
+    `).run(observationId, Date.now(), metadata, observationId);
+  }
+
+  /**
+   * Reverse dismissObservation — the observation resumes surfacing everywhere.
+   * No-op when the observation was never dismissed.
+   */
+  undismissObservation(observationId: number): void {
+    this.db.prepare(`
+      DELETE FROM observation_feedback
+      WHERE observation_id = ? AND signal_type = 'dismissed'
+    `).run(observationId);
+  }
+
+  /** True when the observation currently carries a 'dismissed' feedback signal. */
+  isDismissed(observationId: number): boolean {
+    return this.db.prepare(`
+      SELECT 1 FROM observation_feedback
+      WHERE observation_id = ? AND signal_type = 'dismissed'
+      LIMIT 1
+    `).get(observationId) != null;
   }
 
   getSummaryForSession(memorySessionId: string, platformSource?: string): SummaryDetailRow | null {
@@ -1869,6 +2172,72 @@ export class SessionStore {
     return result?.prompt_text ?? null;
   }
 
+  // #3038 — resolve the dedup knobs from settings (cheap; off by default).
+  // Garbage/NaN values fall back to the safe defaults rather than disabling guards.
+  private dedupConfig(): DedupRuntimeConfig & { enabled: boolean; minProjectDocs: number } {
+    const num = (key: keyof SettingsDefaults, fallback: number): number => {
+      const v = Number(SettingsDefaultsManager.get(key));
+      return Number.isFinite(v) ? v : fallback;
+    };
+    // Integer knobs are truncated — maxScan is bound as a SQL `LIMIT ?`, so a
+    // fractional misconfig must not reach the binding as a float (review N1).
+    const int = (key: keyof SettingsDefaults, fallback: number): number => Math.trunc(num(key, fallback));
+    return {
+      enabled: SettingsDefaultsManager.getBool('CLAUDE_MEM_DEDUP_ENABLED'),
+      cosineThreshold: num('CLAUDE_MEM_DEDUP_COSINE_THRESHOLD', 0.8),
+      idfVetoDf: int('CLAUDE_MEM_DEDUP_IDF_VETO_DF', 10),
+      minSharedTokens: int('CLAUDE_MEM_DEDUP_MIN_SHARED_TOKENS', 2),
+      maxScan: int('CLAUDE_MEM_DEDUP_MAX_SCAN', 2000),
+      maxBackfillRows: int('CLAUDE_MEM_DEDUP_MAX_BACKFILL_ROWS', 50000),
+      minProjectDocs: int('CLAUDE_MEM_DEDUP_MIN_PROJECT_DOCS', 10),
+    };
+  }
+
+  // #3038 — read-only listing of Tier-1 near-duplicate candidates (joined to both titles).
+  listDedupCandidates(
+    project?: string,
+    limit = 100
+  ): Array<{
+    id: number; project: string; method: string; score: number; status: string; created_at_epoch: number;
+    observation_id: number; observation_title: string | null;
+    duplicate_of_id: number; duplicate_of_title: string | null;
+  }> {
+    type Row = {
+      id: number; project: string; method: string; score: number; status: string; created_at_epoch: number;
+      observation_id: number; observation_title: string | null;
+      duplicate_of_id: number; duplicate_of_title: string | null;
+    };
+    // Two explicit prepared statements — no conditional SQL-fragment interpolation.
+    const select =
+      'SELECT c.id, c.project, c.method, c.score, c.status, c.created_at_epoch, ' +
+      'c.observation_id, o1.title AS observation_title, c.duplicate_of_id, o2.title AS duplicate_of_title ' +
+      'FROM observation_dedup_candidates c ' +
+      'JOIN observations o1 ON o1.id = c.observation_id ' +
+      'JOIN observations o2 ON o2.id = c.duplicate_of_id ';
+    const order = 'ORDER BY c.score DESC, c.id DESC LIMIT ?';
+    return project
+      ? this.db.prepare(`${select}WHERE c.project = ? ${order}`).all(project, limit) as Row[]
+      : this.db.prepare(`${select}${order}`).all(limit) as Row[];
+  }
+
+  // #3038 — opt-in dedup-scan: backfill the IDF model + sweep all projects for candidates.
+  runDedupScan(): { project: string; docs: number; candidates: number }[] {
+    return runDedupScanAll(this.db, this.dedupConfig());
+  }
+
+  // Forward IDF maintenance + Tier-1 candidate scan for a freshly-inserted observation.
+  private maintainDedupOnInsert(
+    project: string,
+    obsId: number,
+    title: string | null | undefined,
+    dedup: DedupRuntimeConfig & { minProjectDocs: number }
+  ): void {
+    bumpTokenDf(this.db, project, title);
+    if (isFuzzyReady(this.db, project, dedup.minProjectDocs)) {
+      recordTier1Candidates(this.db, project, obsId, title, dedup);
+    }
+  }
+
   storeObservation(
     memorySessionId: string,
     project: string,
@@ -1888,20 +2257,60 @@ export class SessionStore {
     promptNumber?: number,
     discoveryTokens: number = 0,
     overrideTimestampEpoch?: number,
-    generatedByModel?: string
+    generatedByModel?: string,
+    contentSessionId?: string | null
   ): { id: number; createdAtEpoch: number } {
-    const result = this.storeObservations(
+    // storeObservations skips empty-title rows, which would leave no id to return here.
+    // This wrapper stores exactly one observation, so require a title up front rather than
+    // returning an undefined id.
+    if (!observation.title || observation.title.trim() === '') {
+      throw new Error('storeObservation requires a non-empty title');
+    }
+
+    const contentHash = computeObservationContentHash(memorySessionId, observation.title, observation.narrative);
+
+    const stmt = this.db.prepare(`
+      INSERT INTO observations
+      (memory_session_id, project, type, title, subtitle, facts, narrative, concepts,
+       files_read, files_modified, prompt_number, discovery_tokens, agent_type, agent_id, content_hash, created_at, created_at_epoch,
+       generated_by_model, metadata, content_session_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(memory_session_id, content_hash) DO NOTHING
+      RETURNING id, created_at_epoch
+    `);
+
+    const inserted = stmt.get(
       memorySessionId,
       project,
       [observation],
       null,
       promptNumber,
       discoveryTokens,
-      overrideTimestampEpoch,
-      generatedByModel
-    );
+      observation.agent_type ?? null,
+      observation.agent_id ?? null,
+      contentHash,
+      timestampIso,
+      timestampEpoch,
+      generatedByModel || null,
+      observation.metadata ?? null,
+      contentSessionId ?? null
+    ) as { id: number; created_at_epoch: number } | null;
 
-    return { id: result.observationIds[0], createdAtEpoch: result.createdAtEpoch };
+    if (inserted) {
+      if (dedup.enabled) this.maintainDedupOnInsert(project, inserted.id, observation.title, dedup);
+      return { id: inserted.id, createdAtEpoch: inserted.created_at_epoch };
+    }
+
+    const existing = this.db.prepare(
+      'SELECT id, created_at_epoch FROM observations WHERE memory_session_id = ? AND content_hash = ?'
+    ).get(memorySessionId, contentHash) as { id: number; created_at_epoch: number } | null;
+
+    if (!existing) {
+      throw new Error(
+        `storeObservation: ON CONFLICT without existing row for content_hash=${contentHash}`
+      );
+    }
+    return { id: existing.id, createdAtEpoch: existing.created_at_epoch };
   }
 
   storeSummary(
@@ -1917,7 +2326,8 @@ export class SessionStore {
     },
     promptNumber?: number,
     discoveryTokens: number = 0,
-    overrideTimestampEpoch?: number
+    overrideTimestampEpoch?: number,
+    contentSessionId?: string | null
   ): { id: number; createdAtEpoch: number } {
     const timestampEpoch = overrideTimestampEpoch ?? Date.now();
     const timestampIso = new Date(timestampEpoch).toISOString();
@@ -1925,8 +2335,9 @@ export class SessionStore {
     const stmt = this.db.prepare(`
       INSERT INTO session_summaries
       (memory_session_id, project, request, investigated, learned, completed,
-       next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch,
+       content_session_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const result = stmt.run(
@@ -1941,7 +2352,8 @@ export class SessionStore {
       promptNumber || null,
       discoveryTokens,
       timestampIso,
-      timestampEpoch
+      timestampEpoch,
+      contentSessionId ?? null
     );
 
     return {
@@ -1977,10 +2389,12 @@ export class SessionStore {
     promptNumber?: number,
     discoveryTokens: number = 0,
     overrideTimestampEpoch?: number,
-    generatedByModel?: string
+    generatedByModel?: string,
+    contentSessionId?: string | null
   ): { observationIds: number[]; summaryId: number | null; createdAtEpoch: number } {
     const timestampEpoch = overrideTimestampEpoch ?? Date.now();
     const timestampIso = new Date(timestampEpoch).toISOString();
+    const dedup = this.dedupConfig();
 
     const storeTx = this.db.transaction(() => {
       const observationIds: number[] = [];
@@ -1989,7 +2403,155 @@ export class SessionStore {
         INSERT INTO observations
         (memory_session_id, project, type, title, subtitle, facts, narrative, concepts,
          files_read, files_modified, prompt_number, discovery_tokens, agent_type, agent_id, content_hash, created_at, created_at_epoch,
-         generated_by_model, metadata)
+         generated_by_model, content_session_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(memory_session_id, content_hash) DO NOTHING
+        RETURNING id
+      `);
+      const lookupExistingStmt = this.db.prepare(
+        'SELECT id FROM observations WHERE memory_session_id = ? AND content_hash = ?'
+      );
+
+      for (const observation of observations) {
+        // Skip observations with an empty title. They're malformed, low-signal rows that
+        // just take up space in the recency-based recall window without adding any facts.
+        if (!observation.title || observation.title.trim() === '') {
+          logger.debug('DB', 'Skipping observation with empty title');
+          continue;
+        }
+
+        const contentHash = computeObservationContentHash(memorySessionId, observation.title, observation.narrative);
+        const titleNormKey = computeTitleNormKey(project, observation.title);
+
+        // Tier-0 (#3038): cross-session normalized-title duplicate (incl. earlier items
+        // in THIS batch — already inserted and visible in-transaction) → bump + reuse.
+        if (dedup.enabled) {
+          // Retry idempotency (see storeObservation): identical (session, content_hash)
+          // redelivery returns the existing row without bumping occurrence_count.
+          const retry = lookupExistingStmt.get(memorySessionId, contentHash) as { id: number } | null;
+          if (retry) { observationIds.push(retry.id); continue; }
+
+          const canonical = findTier0Canonical(this.db, project, titleNormKey);
+          if (canonical) {
+            this.db.prepare('UPDATE observations SET occurrence_count = occurrence_count + 1 WHERE id = ?').run(canonical.id);
+            observationIds.push(canonical.id);
+            continue;
+          }
+        }
+
+        const inserted = obsStmt.get(
+          memorySessionId,
+          project,
+          observation.type,
+          observation.title,
+          observation.subtitle,
+          JSON.stringify(observation.facts),
+          observation.narrative,
+          JSON.stringify(observation.concepts),
+          JSON.stringify(observation.files_read),
+          JSON.stringify(observation.files_modified),
+          promptNumber || null,
+          discoveryTokens,
+          observation.agent_type ?? null,
+          observation.agent_id ?? null,
+          contentHash,
+          timestampIso,
+          timestampEpoch,
+          generatedByModel || null,
+          contentSessionId ?? null
+        ) as { id: number } | null;
+
+        if (inserted) {
+          if (dedup.enabled) this.maintainDedupOnInsert(project, inserted.id, observation.title, dedup);
+          observationIds.push(inserted.id);
+          continue;
+        }
+
+        const existing = lookupExistingStmt.get(memorySessionId, contentHash) as { id: number } | null;
+        if (!existing) {
+          throw new Error(
+            `storeObservations: ON CONFLICT without existing row for content_hash=${contentHash}`
+          );
+        }
+        observationIds.push(existing.id);
+      }
+
+      let summaryId: number | null = null;
+      if (summary) {
+        const summaryStmt = this.db.prepare(`
+          INSERT INTO session_summaries
+          (memory_session_id, project, request, investigated, learned, completed,
+           next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch,
+           content_session_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const result = summaryStmt.run(
+          memorySessionId,
+          project,
+          summary.request,
+          summary.investigated,
+          summary.learned,
+          summary.completed,
+          summary.next_steps,
+          summary.notes,
+          promptNumber || null,
+          discoveryTokens,
+          timestampIso,
+          timestampEpoch,
+          contentSessionId ?? null
+        );
+        summaryId = Number(result.lastInsertRowid);
+      }
+
+      return { observationIds, summaryId, createdAtEpoch: timestampEpoch };
+    });
+
+    return storeTx();
+  }
+
+  storeObservationsAndMarkComplete(
+    memorySessionId: string,
+    project: string,
+    observations: Array<{
+      type: string;
+      title: string | null;
+      subtitle: string | null;
+      facts: string[];
+      narrative: string | null;
+      concepts: string[];
+      files_read: string[];
+      files_modified: string[];
+      agent_type?: string | null;
+      agent_id?: string | null;
+    }>,
+    summary: {
+      request: string;
+      investigated: string;
+      learned: string;
+      completed: string;
+      next_steps: string;
+      notes: string | null;
+    } | null,
+    messageId: number,
+    _pendingStore: unknown,
+    promptNumber?: number,
+    discoveryTokens: number = 0,
+    overrideTimestampEpoch?: number,
+    generatedByModel?: string,
+    contentSessionId?: string | null
+  ): { observationIds: number[]; summaryId?: number; createdAtEpoch: number } {
+    const timestampEpoch = overrideTimestampEpoch ?? Date.now();
+    const timestampIso = new Date(timestampEpoch).toISOString();
+
+    const storeAndMarkTx = this.db.transaction(() => {
+      const observationIds: number[] = [];
+
+      const obsStmt = this.db.prepare(`
+        INSERT INTO observations
+        (memory_session_id, project, type, title, subtitle, facts, narrative, concepts,
+         files_read, files_modified, prompt_number, discovery_tokens, agent_type, agent_id, content_hash, created_at, created_at_epoch,
+         generated_by_model, content_session_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(memory_session_id, content_hash) DO NOTHING
         RETURNING id
@@ -2019,7 +2581,7 @@ export class SessionStore {
           timestampIso,
           timestampEpoch,
           generatedByModel || null,
-          observation.metadata ?? null
+          contentSessionId ?? null
         ) as { id: number } | null;
 
         if (inserted) {
@@ -2030,19 +2592,20 @@ export class SessionStore {
         const existing = lookupExistingStmt.get(memorySessionId, contentHash) as { id: number } | null;
         if (!existing) {
           throw new Error(
-            `storeObservations: ON CONFLICT without existing row for content_hash=${contentHash}`
+            `storeObservationsAndMarkComplete: ON CONFLICT without existing row for content_hash=${contentHash}`
           );
         }
         observationIds.push(existing.id);
       }
 
-      let summaryId: number | null = null;
+      let summaryId: number | undefined;
       if (summary) {
         const summaryStmt = this.db.prepare(`
           INSERT INTO session_summaries
           (memory_session_id, project, request, investigated, learned, completed,
-           next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           next_steps, notes, prompt_number, discovery_tokens, created_at, created_at_epoch,
+           content_session_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
         const result = summaryStmt.run(
@@ -2057,15 +2620,26 @@ export class SessionStore {
           promptNumber || null,
           discoveryTokens,
           timestampIso,
-          timestampEpoch
+          timestampEpoch,
+          contentSessionId ?? null
         );
         summaryId = Number(result.lastInsertRowid);
+      }
+
+      // Current queue rows are live work only; completed work is removed, not retained as processed.
+      const deleteStmt = this.db.prepare(`
+        DELETE FROM pending_messages
+        WHERE id = ? AND status = 'processing'
+      `);
+      const deleteResult = deleteStmt.run(messageId);
+      if (deleteResult.changes !== 1) {
+        throw new Error(`storeObservationsAndMarkComplete: failed to complete pending message ${messageId}`);
       }
 
       return { observationIds, summaryId, createdAtEpoch: timestampEpoch };
     });
 
-    return storeTx();
+    return storeAndMarkTx();
   }
 
   getSessionSummariesByIds(
@@ -2415,6 +2989,7 @@ export class SessionStore {
 
   importSessionSummary(summary: {
     memory_session_id: string;
+    content_session_id?: string | null;
     project: string;
     request: string | null;
     investigated: string | null;
@@ -2439,14 +3014,15 @@ export class SessionStore {
 
     const stmt = this.db.prepare(`
       INSERT INTO session_summaries (
-        memory_session_id, project, request, investigated, learned,
+        memory_session_id, content_session_id, project, request, investigated, learned,
         completed, next_steps, files_read, files_edited, notes,
         prompt_number, discovery_tokens, created_at, created_at_epoch
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const result = stmt.run(
       summary.memory_session_id,
+      summary.content_session_id ?? null,
       summary.project,
       summary.request,
       summary.investigated,
@@ -2467,6 +3043,7 @@ export class SessionStore {
 
   importObservation(obs: {
     memory_session_id: string;
+    content_session_id?: string | null;
     project: string;
     text: string | null;
     type: string;
@@ -2495,15 +3072,16 @@ export class SessionStore {
 
     const stmt = this.db.prepare(`
       INSERT INTO observations (
-        memory_session_id, project, text, type, title, subtitle,
+        memory_session_id, content_session_id, project, text, type, title, subtitle,
         facts, narrative, concepts, files_read, files_modified,
         prompt_number, discovery_tokens, agent_type, agent_id,
         created_at, created_at_epoch
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const result = stmt.run(
       obs.memory_session_id,
+      obs.content_session_id ?? null,
       obs.project,
       obs.text,
       obs.type,

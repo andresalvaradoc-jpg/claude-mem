@@ -41,28 +41,47 @@ export interface UserPrompt {
   created_at_epoch: number;
 }
 
+export interface AdvisorCall {
+  id: number;
+  session_db_id: number;
+  content_session_id: string;
+  project: string;
+  platform_source: string;
+  tool_use_id: string;
+  advisor_model: string | null;
+  cwd: string | null;
+  last_user_message: string | null;
+  transcript_path: string | null;
+  transcript_line_number: number | null;
+  advice: string;
+  occurred_at_epoch: number;
+  created_at: string;
+  created_at_epoch: number;
+}
+
 export type FeedItem =
   | (Observation & { itemType: 'observation' })
   | (Summary & { itemType: 'summary' })
-  | (UserPrompt & { itemType: 'prompt' });
+  | (UserPrompt & { itemType: 'prompt' })
+  | (AdvisorCall & { itemType: 'advisor_call' });
+
+export type FeedItemType = 'observation' | 'summary' | 'prompt';
 
 export interface StreamEvent {
-  type: 'initial_load' | 'new_observation' | 'new_summary' | 'new_prompt' | 'processing_status';
+  type: 'initial_load' | 'new_observation' | 'new_summary' | 'new_prompt' | 'processing_status' | 'item_deleted';
   observations?: Observation[];
   summaries?: Summary[];
   prompts?: UserPrompt[];
+  advisorCalls?: AdvisorCall[];
   projects?: string[];
   observation?: Observation;
   summary?: Summary;
   prompt?: UserPrompt;
+  advisorCall?: AdvisorCall;
   isProcessing?: boolean;
   queueDepth?: number;
-}
-
-export interface ProjectCatalog {
-  projects: string[];
-  sources: string[];
-  projectsBySource: Record<string, string[]>;
+  itemType?: FeedItemType;
+  id?: number;
 }
 
 export interface Settings {
@@ -70,15 +89,35 @@ export interface Settings {
   CLAUDE_MEM_CONTEXT_OBSERVATIONS: string;
   CLAUDE_MEM_WORKER_PORT: string;
   CLAUDE_MEM_WORKER_HOST: string;
+  CLAUDE_MEM_ALLOW_DISMISS?: string;
+  CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS?: string;
+  CLAUDE_MEM_SKIP_AGENT_TYPES?: string;
 
   CLAUDE_MEM_PROVIDER?: string;  
   CLAUDE_MEM_GEMINI_API_KEY?: string;
   CLAUDE_MEM_GEMINI_MODEL?: string;  
   CLAUDE_MEM_GEMINI_RATE_LIMITING_ENABLED?: string;  
+  CLAUDE_MEM_AGY_CLI_MODEL?: string;
+  CLAUDE_MEM_AGY_CLI_PATH?: string;
+  CLAUDE_MEM_AGY_CLI_TIMEOUT_MS?: string;
   CLAUDE_MEM_OPENROUTER_API_KEY?: string;
   CLAUDE_MEM_OPENROUTER_MODEL?: string;
+  CLAUDE_MEM_OPENROUTER_BASE_URL?: string;
   CLAUDE_MEM_OPENROUTER_SITE_URL?: string;
   CLAUDE_MEM_OPENROUTER_APP_NAME?: string;
+  CLAUDE_MEM_OPENROUTER_REASONING_EFFORT?: string;
+  CLAUDE_MEM_OPENROUTER_EXTRA_BODY?: string;
+  CLAUDE_MEM_CODEX_MODEL?: string;
+  CLAUDE_MEM_CODEX_PATH?: string;
+  CLAUDE_MEM_CODEX_REASONING_EFFORT?: string;
+  CLAUDE_MEM_CODEX_MAX_CONTEXT_MESSAGES?: string;
+  CLAUDE_MEM_CODEX_MAX_TOKENS?: string;
+  CLAUDE_MEM_CODEX_TIMEOUT_MS?: string;
+  CLAUDE_MEM_KIRO_MODEL?: string;
+  CLAUDE_MEM_KIRO_CLI_PATH?: string;
+
+  CLAUDE_MEM_DEEPSEEK_API_KEY?: string;
+  CLAUDE_MEM_DEEPSEEK_MODEL?: string;
 
   CLAUDE_MEM_CONTEXT_SHOW_READ_TOKENS?: string;
   CLAUDE_MEM_CONTEXT_SHOW_WORK_TOKENS?: string;
