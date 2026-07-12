@@ -23,6 +23,11 @@ Manages semantic versioning for the claude-mem project itself. Handles updating 
 
 **Usage**: Only for claude-mem maintainers releasing new versions.
 
+### frontend-design
+Design guidance for building distinctive, intentional UI. Installed from `anthropics/skills` via `npx skills add` (source content lives in `.agents/skills/frontend-design`, symlinked here).
+
+**Usage**: When working on the Viewer UI (`src/ui/viewer/`) or other frontend surfaces.
+
 ## Adding New Skills
 
 **For claude-mem development** → Add to `.claude/skills/`
