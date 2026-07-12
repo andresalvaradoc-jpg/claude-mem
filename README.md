@@ -75,6 +75,14 @@ Start a new Claude Code session in the terminal and enter the following commands
 
 Restart Claude Code. Context from previous sessions will automatically appear in new sessions.
 
+**Just the search skill:** if claude-mem is already running (or you're installing into an agent that supports [skills](https://github.com/vercel-labs/skills) but not the Claude Code plugin marketplace), you can install only the `mem-search` skill:
+
+```bash
+npx skills add https://github.com/thedotmack/claude-mem --skill mem-search
+```
+
+This requires the claude-mem worker service to already be running and reachable — see the [Claude Desktop guide](https://docs.claude-mem.ai/usage/claude-desktop) for MCP server setup.
+
 **Key Features:**
 
 - 🧠 **Persistent Memory** - Context survives across sessions

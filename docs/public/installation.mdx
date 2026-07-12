@@ -29,6 +29,16 @@ Start a new Claude Code session and you'll see context from previous sessions au
 - **Bun**: JavaScript runtime and process manager (auto-installed if missing)
 - **SQLite 3**: For persistent storage (bundled)
 
+## Installing Just the Search Skill
+
+If you already have claude-mem's worker service running (installed via the plugin marketplace, or on another machine you can reach), you can install only the `mem-search` skill into any agent that supports the [skills CLI](https://github.com/vercel-labs/skills):
+
+```bash
+npx skills add https://github.com/thedotmack/claude-mem --skill mem-search
+```
+
+This installs the skill file only — it does not install or start the worker service. The skill talks to the worker's HTTP API, so the worker must already be running and, for agents other than Claude Code, the `mem-search` MCP server must be configured separately. See the [Claude Desktop guide](usage/claude-desktop) for the MCP server setup steps.
+
 ## Advanced Installation
 
 For development or testing, you can clone and build from source:
