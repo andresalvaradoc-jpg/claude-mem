@@ -33,6 +33,11 @@ Create, read, and edit `.pptx` files. Installed from `anthropics/skills` via `np
 
 **Usage**: When producing or working with slide decks/presentations related to claude-mem.
 
+### xlsx
+Create, read, and edit `.xlsx` spreadsheets. Installed from `anthropics/skills` via `npx skills add` (source content lives in `.agents/skills/xlsx`, symlinked here).
+
+**Usage**: When producing or working with spreadsheets related to claude-mem.
+
 ## Adding New Skills
 
 **For claude-mem development** → Add to `.claude/skills/`
