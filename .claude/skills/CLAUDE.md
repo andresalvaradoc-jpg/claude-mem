@@ -28,6 +28,11 @@ Design guidance for building distinctive, intentional UI. Installed from `anthro
 
 **Usage**: When working on the Viewer UI (`src/ui/viewer/`) or other frontend surfaces.
 
+### pptx
+Create, read, and edit `.pptx` files. Installed from `anthropics/skills` via `npx skills add` (source content lives in `.agents/skills/pptx`, symlinked here).
+
+**Usage**: When producing or working with slide decks/presentations related to claude-mem.
+
 ## Adding New Skills
 
 **For claude-mem development** → Add to `.claude/skills/`
