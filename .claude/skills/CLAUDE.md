@@ -38,6 +38,11 @@ Create, read, and edit `.xlsx` spreadsheets. Installed from `anthropics/skills` 
 
 **Usage**: When producing or working with spreadsheets related to claude-mem.
 
+### docx
+Create, read, and edit `.docx` Word documents. Installed from `anthropics/skills` via `npx skills add` (source content lives in `.agents/skills/docx`, symlinked here).
+
+**Usage**: When producing or working with Word documents related to claude-mem.
+
 ## Adding New Skills
 
 **For claude-mem development** → Add to `.claude/skills/`
